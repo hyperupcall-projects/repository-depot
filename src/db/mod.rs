@@ -1,4 +1,4 @@
-//! The SQLite database in `~/.local/share/repodepot/repodepot.db`.
+//! The SQLite database in `~/.local/share/repository-depot/repository-depot.db`.
 
 pub mod github;
 mod tags;
@@ -28,8 +28,26 @@ const MIGRATIONS: &[M<'static>] = &[
 ];
 
 /// Stamped into every database this app creates (SQLite's `application_id`), so a file
-/// written by some other program (even one also called Repo Depot) is never mistaken for ours.
-const APPLICATION_ID: i32 = 0x4445_504F; // "DEPO", for Depot
+/// written by some other program (even one also called Repository Depot) is never mistaken for ours.
+///
+/// SQLite's id is four bytes, so the full name doesn't fit: hash `REPOSITORY_DEPOT` instead, which
+/// depends on every character.
+const APPLICATION_ID: i32 = fnv1a_32(b"REPOSITORY_DEPOT");
+
+/// The stamp earlier builds wrote (`DEPO`); accepted so their databases are adopted.
+const LEGACY_APPLICATION_ID: i32 = 0x4445_504F;
+
+/// FNV-1a, 32-bit: a small, stable hash that runs at compile time.
+const fn fnv1a_32(bytes: &[u8]) -> i32 {
+    let mut hash = 0x811c_9dc5_u32;
+    let mut i = 0;
+    while i < bytes.len() {
+        hash ^= bytes[i] as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+        i += 1;
+    }
+    hash as i32
+}
 
 /// Tables and columns each migration creates; a database without a stamp must have all of
 /// them (up to its version) to count as ours.
@@ -136,7 +154,7 @@ impl Db {
         // Before anything writes to the file: make sure it's ours.
         check_owner(&conn).map_err(|problem| {
             anyhow::anyhow!(
-                "{} {problem} Repo Depot hasn't changed it. Move it somewhere else (Repo Depot \
+                "{} {problem} Repository Depot hasn't changed it. Move it somewhere else (Repository Depot \
                  will start a new one), or give the other program its own folder.",
                 path.display()
             )
@@ -389,9 +407,14 @@ fn check_owner(conn: &Connection) -> std::result::Result<(), String> {
     if application_id == i64::from(APPLICATION_ID) {
         return Ok(());
     }
+    // An old stamp is still ours; `prepare` restamps it once the schema is up to date.
+    if application_id == i64::from(LEGACY_APPLICATION_ID) {
+        return Ok(());
+    }
     if application_id != 0 {
         return Err(
-            "belongs to a different program (its SQLite application ID isn't Repo Depot's).".into(),
+            "belongs to a different program (its SQLite application ID isn't Repository Depot's)."
+                .into(),
         );
     }
     let version = query("PRAGMA user_version")?;
@@ -401,7 +424,7 @@ fn check_owner(conn: &Connection) -> std::result::Result<(), String> {
     }
     if version > MIGRATIONS.len() as i64 {
         return Err(format!(
-            "is at schema version {version}, newer than this build of Repo Depot knows \
+            "is at schema version {version}, newer than this build of Repository Depot knows \
              (it knows up to {}).",
             MIGRATIONS.len()
         ));
@@ -421,7 +444,7 @@ fn check_owner(conn: &Connection) -> std::result::Result<(), String> {
             .map_err(|e| format!("couldn't be read: {e}."))?;
         if let Some(missing) = columns.iter().find(|c| !present.iter().any(|p| p == *c)) {
             return Err(format!(
-                "was written by a different program, maybe another app also called Repo Depot: \
+                "was written by a different program, maybe another app also called Repository Depot: \
                  its {table} table has no {missing} column, so its layout isn't this app's."
             ));
         }
@@ -523,11 +546,13 @@ mod tests {
     }
 
     fn temp_db(test: &str) -> std::path::PathBuf {
-        let dir =
-            std::env::temp_dir().join(format!("repodepot-owner-{test}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "repository-depot-owner-{test}-{}",
+            std::process::id()
+        ));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir.join("repodepot.db")
+        dir.join("repository-depot.db")
     }
 
     #[test]
@@ -540,6 +565,23 @@ mod tests {
             .pragma_query_value(None, "application_id", |r| r.get(0))
             .unwrap();
         assert_eq!(id, APPLICATION_ID);
+        fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn databases_with_the_old_stamp_are_adopted() {
+        let path = temp_db("old-stamp");
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.pragma_update(None, "application_id", LEGACY_APPLICATION_ID)
+                .unwrap();
+        }
+        let db = Db::open(&path).unwrap();
+        let id: i32 = db
+            .conn
+            .pragma_query_value(None, "application_id", |r| r.get(0))
+            .unwrap();
+        assert_eq!(id, APPLICATION_ID, "restamped");
         fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
 
@@ -604,7 +646,7 @@ mod tests {
 
     #[test]
     fn other_programs_databases_are_refused_untouched() {
-        // Shaped like the other Repo Depot's: same version number, different columns.
+        // Shaped like the other Repository Depot's: same version number, different columns.
         let path = temp_db("foreign");
         {
             let conn = Connection::open(&path).unwrap();

@@ -1,17 +1,20 @@
 #!/usr/bin/env bash
-# Builds Repo Depot and installs it for the current user as a desktop application: the binary,
+# Builds Repository Depot and installs it for the current user as a desktop application: the binary,
 # its icon and a launcher entry. Set PREFIX to install somewhere other than ~/.local.
 #
 #   scripts/install.sh              build and install
 #   scripts/install.sh --uninstall  remove what an install put there
 set -euo pipefail
 
-app_id=repodepot # the window's app id, so the desktop matches open windows to this entry
+app_id=repository-depot # the window's app id, so the desktop matches open windows to this entry
+# KDE resolves any "repository-*" icon to Breeze's "repository" (database) icon, so the icon
+# needs a distinct name of its own.
+icon_name=repositorydepot
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 prefix=${PREFIX:-$HOME/.local}
 bin=$prefix/bin/$app_id
 icons=$prefix/share/icons/hicolor
-icon=$icons/scalable/apps/$app_id.svg
+icon=$icons/scalable/apps/$icon_name.svg
 apps=$prefix/share/applications
 entry=$apps/$app_id.desktop
 
@@ -37,7 +40,7 @@ case ${1:-} in
 --uninstall)
 	rm -fv -- "$bin" "$icon" "$entry"
 	refresh
-	echo "Uninstalled Repo Depot. Its settings and database are left in place."
+	echo "Uninstalled Repository Depot. Its settings and database are left in place."
 	exit 0
 	;;
 *)
@@ -54,11 +57,11 @@ mkdir -p -- "$apps"
 cat >"$entry" <<EOF
 [Desktop Entry]
 Type=Application
-Name=Repo Depot
+Name=Repository Depot
 GenericName=Repository Manager
 Comment=Find, clone, tag and open your GitHub repositories
 Exec="$bin"
-Icon=$app_id
+Icon=$icon_name
 Terminal=false
 Categories=Development;RevisionControl;
 Keywords=git;github;repository;clone;
@@ -67,4 +70,4 @@ StartupWMClass=$app_id
 EOF
 
 refresh
-echo "Installed Repo Depot: $bin"
+echo "Installed Repository Depot: $bin"

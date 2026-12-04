@@ -21,13 +21,13 @@ use crate::token;
 /// Clones one repo. `set -e` covers only the clone itself: failing to add the upstream remote
 /// is reported but doesn't fail (and so doesn't delete) a good clone.
 const CLONE_SCRIPT: &str = r#"set -e
-git clone --progress --origin "$REPODEPOT_REMOTE" $REPODEPOT_CLONE_FLAGS -- "$REPODEPOT_URL" "$REPODEPOT_DEST"
+git clone --progress --origin "$REPOSITORY_DEPOT_REMOTE" $REPOSITORY_DEPOT_CLONE_FLAGS -- "$REPOSITORY_DEPOT_URL" "$REPOSITORY_DEPOT_DEST"
 set +e
-if [ -n "$REPODEPOT_UPSTREAM_URL" ]; then
-  if git -C "$REPODEPOT_DEST" remote add "$REPODEPOT_UPSTREAM" "$REPODEPOT_UPSTREAM_URL"; then
-    echo "Added remote $REPODEPOT_UPSTREAM: $REPODEPOT_UPSTREAM_URL"
+if [ -n "$REPOSITORY_DEPOT_UPSTREAM_URL" ]; then
+  if git -C "$REPOSITORY_DEPOT_DEST" remote add "$REPOSITORY_DEPOT_UPSTREAM" "$REPOSITORY_DEPOT_UPSTREAM_URL"; then
+    echo "Added remote $REPOSITORY_DEPOT_UPSTREAM: $REPOSITORY_DEPOT_UPSTREAM_URL"
   else
-    echo "Couldn't add remote $REPODEPOT_UPSTREAM: $REPODEPOT_UPSTREAM_URL" >&2
+    echo "Couldn't add remote $REPOSITORY_DEPOT_UPSTREAM: $REPOSITORY_DEPOT_UPSTREAM_URL" >&2
   fi
 fi
 exit 0"#;
@@ -166,15 +166,21 @@ pub(super) async fn clone_repos(
         });
         taken.insert(rel.to_lowercase());
         let env = [
-            ("REPODEPOT_URL", item.ssh_url.clone()),
-            ("REPODEPOT_DEST", rel.clone()),
-            ("REPODEPOT_REMOTE", config.remotes.default_name.clone()),
-            ("REPODEPOT_UPSTREAM", config.remotes.upstream_name.clone()),
+            ("REPOSITORY_DEPOT_URL", item.ssh_url.clone()),
+            ("REPOSITORY_DEPOT_DEST", rel.clone()),
             (
-                "REPODEPOT_UPSTREAM_URL",
+                "REPOSITORY_DEPOT_REMOTE",
+                config.remotes.default_name.clone(),
+            ),
+            (
+                "REPOSITORY_DEPOT_UPSTREAM",
+                config.remotes.upstream_name.clone(),
+            ),
+            (
+                "REPOSITORY_DEPOT_UPSTREAM_URL",
                 item.upstream_url.clone().unwrap_or_default(),
             ),
-            ("REPODEPOT_CLONE_FLAGS", flags.join(" ")),
+            ("REPOSITORY_DEPOT_CLONE_FLAGS", flags.join(" ")),
         ];
         targets.push(Target {
             name: item.full_name.clone(),

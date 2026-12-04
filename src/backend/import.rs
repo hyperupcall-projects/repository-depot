@@ -14,20 +14,20 @@ use crate::jobs::{RunSpec, Target};
 /// Moves one repo. `mv` renames when it can and copies across filesystems; `-n` refuses to
 /// overwrite, and the check afterwards turns a refusal into a failure.
 const MOVE_SCRIPT: &str = r#"set -e
-mkdir -p -- "$(dirname -- "$REPODEPOT_DEST")"
-mv -n -T -- "$REPODEPOT_SOURCE" "$REPODEPOT_DEST"
-if [ -e "$REPODEPOT_SOURCE" ]; then
-  echo "Not moved: something is already at $REPODEPOT_DEST" >&2
+mkdir -p -- "$(dirname -- "$REPOSITORY_DEPOT_DEST")"
+mv -n -T -- "$REPOSITORY_DEPOT_SOURCE" "$REPOSITORY_DEPOT_DEST"
+if [ -e "$REPOSITORY_DEPOT_SOURCE" ]; then
+  echo "Not moved: something is already at $REPOSITORY_DEPOT_DEST" >&2
   exit 1
 fi
-echo "Moved $REPODEPOT_SOURCE to $REPODEPOT_DEST"
+echo "Moved $REPOSITORY_DEPOT_SOURCE to $REPOSITORY_DEPOT_DEST"
 set +e
-if [ -n "$(ls -A "$REPODEPOT_DEST/.git/worktrees" 2>/dev/null)" ]; then
-  git -C "$REPODEPOT_DEST" worktree repair && echo "Repaired linked worktrees"
+if [ -n "$(ls -A "$REPOSITORY_DEPOT_DEST/.git/worktrees" 2>/dev/null)" ]; then
+  git -C "$REPOSITORY_DEPOT_DEST" worktree repair && echo "Repaired linked worktrees"
 fi
-if [ -n "$REPODEPOT_RENAME_ORIGIN" ]; then
-  git -C "$REPODEPOT_DEST" remote rename origin "$REPODEPOT_RENAME_ORIGIN" \
-    && echo "Renamed remote origin to $REPODEPOT_RENAME_ORIGIN"
+if [ -n "$REPOSITORY_DEPOT_RENAME_ORIGIN" ]; then
+  git -C "$REPOSITORY_DEPOT_DEST" remote rename origin "$REPOSITORY_DEPOT_RENAME_ORIGIN" \
+    && echo "Renamed remote origin to $REPOSITORY_DEPOT_RENAME_ORIGIN"
 fi
 exit 0"#;
 
@@ -112,11 +112,11 @@ pub(super) async fn run_import(
                 tags: Vec::new(),
                 env: vec![
                     (
-                        "REPODEPOT_SOURCE".to_owned(),
+                        "REPOSITORY_DEPOT_SOURCE".to_owned(),
                         m.source.display().to_string(),
                     ),
-                    ("REPODEPOT_DEST".to_owned(), m.destination.clone()),
-                    ("REPODEPOT_RENAME_ORIGIN".to_owned(), rename),
+                    ("REPOSITORY_DEPOT_DEST".to_owned(), m.destination.clone()),
+                    ("REPOSITORY_DEPOT_RENAME_ORIGIN".to_owned(), rename),
                 ],
             }
         })

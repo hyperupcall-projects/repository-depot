@@ -364,9 +364,9 @@ fn spawn(shell: &str, command: &str, target: &Target, colors: bool) -> std::io::
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("REPODEPOT_REPO", &target.name)
-        .env("REPODEPOT_PATH", &target.path)
-        .env("REPODEPOT_TAGS", target.tags.join(","))
+        .env("REPOSITORY_DEPOT_REPO", &target.name)
+        .env("REPOSITORY_DEPOT_PATH", &target.path)
+        .env("REPOSITORY_DEPOT_TAGS", target.tags.join(","))
         .envs(target.env.iter().map(|(k, v)| (k, v)))
         .kill_on_drop(true);
     if colors {
@@ -485,8 +485,10 @@ mod tests {
 
     impl Folders {
         fn new(test: &str, names: &[&str]) -> Self {
-            let root =
-                std::env::temp_dir().join(format!("repodepot-jobs-{test}-{}", std::process::id()));
+            let root = std::env::temp_dir().join(format!(
+                "repository-depot-jobs-{test}-{}",
+                std::process::id()
+            ));
             let _ = fs::remove_dir_all(&root);
             let targets = names
                 .iter()
@@ -497,7 +499,7 @@ mod tests {
                         name: (*name).to_owned(),
                         path,
                         tags: vec!["work".into(), "rust".into()],
-                        env: vec![("REPODEPOT_EXTRA".into(), format!("extra-{name}"))],
+                        env: vec![("REPOSITORY_DEPOT_EXTRA".into(), format!("extra-{name}"))],
                     }
                 })
                 .collect();
@@ -555,7 +557,7 @@ mod tests {
     async fn exit_codes_and_streams() {
         let folders = Folders::new("exit", &["a/one", "b/two"]);
         let run = finish(spec(
-            r#"echo "out $REPODEPOT_REPO"; echo err >&2; [ "$REPODEPOT_REPO" = a/one ] && exit 3; true"#,
+            r#"echo "out $REPOSITORY_DEPOT_REPO"; echo err >&2; [ "$REPOSITORY_DEPOT_REPO" = a/one ] && exit 3; true"#,
             &folders.targets,
         ))
         .await;
@@ -586,7 +588,7 @@ mod tests {
     async fn environment_and_working_directory() {
         let folders = Folders::new("env", &["me/thing"]);
         let run = finish(spec(
-            r#"echo "$REPODEPOT_PATH|$REPODEPOT_TAGS|$GIT_TERMINAL_PROMPT|$REPODEPOT_EXTRA"; pwd -P; printf 'no newline'"#,
+            r#"echo "$REPOSITORY_DEPOT_PATH|$REPOSITORY_DEPOT_TAGS|$GIT_TERMINAL_PROMPT|$REPOSITORY_DEPOT_EXTRA"; pwd -P; printf 'no newline'"#,
             &folders.targets,
         ))
         .await;
