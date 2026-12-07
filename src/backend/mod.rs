@@ -92,6 +92,7 @@ pub enum Command {
         folder: Option<PathBuf>,
         paths: Vec<PathBuf>,
     },
+    ImportUrl(String),
     Import(Vec<ImportMove>),
     /// Add a manual tag to clones and to repos. The name is normalized first.
     AddTag {
@@ -165,6 +166,7 @@ pub enum Event {
     },
     ImportSearching,
     ImportPreview(Result<ImportPreview, String>),
+    ImportUrlFinished(Result<String, String>),
     /// Manual tags, rules and repo facts, after any change.
     Tags(TagStore),
     /// Tagging, or a change to rules, failed.
@@ -601,6 +603,18 @@ async fn run(
                         .await
                         .map_err(|e| format!("{e:#}"));
                     shared.emitter.emit(Event::ImportPreview(result));
+                });
+            }
+            Command::ImportUrl(url) => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let result = repos::import_url(&shared, &url)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    if result.is_ok() {
+                        repos::refresh_catalog(&shared).await;
+                    }
+                    shared.emitter.emit(Event::ImportUrlFinished(result));
                 });
             }
             Command::Import(moves) => {

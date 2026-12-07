@@ -435,18 +435,29 @@ pub enum Lookup {
     NotFound,
 }
 
+pub async fn look_up_repo(
+    http: &reqwest::Client,
+    token: &str,
+    owner: &str,
+    name: &str,
+) -> Result<Option<RepoMeta>> {
+    let (repo, _) = Client { http, token }.one_repo(owner, name).await?;
+    Ok(repo.map(|repo| repo.meta()))
+}
+
 /// `owner/name`, a GitHub URL, or a bare login.
 pub async fn look_up(http: &reqwest::Client, token: &str, text: &str) -> Result<Lookup> {
-    let client = Client { http, token };
     let text = text.trim();
     if let Some((owner, name)) = parse_repo_reference(text) {
-        let (repo, _) = client.one_repo(&owner, &name).await?;
-        return Ok(repo.map_or(Lookup::NotFound, |r| Lookup::Repo(r.meta())));
+        let repo = look_up_repo(http, token, &owner, &name).await?;
+        return Ok(repo.map_or(Lookup::NotFound, Lookup::Repo));
     }
     if text.is_empty() || text.contains(char::is_whitespace) {
         bail!("Type owner/name, a GitHub URL, or a user or org name.");
     }
-    let (data, _) = client.query(OWNER_EXISTS, json!({ "login": text })).await?;
+    let (data, _) = Client { http, token }
+        .query(OWNER_EXISTS, json!({ "login": text }))
+        .await?;
     Ok(
         match data
             .pointer("/repositoryOwner/login")

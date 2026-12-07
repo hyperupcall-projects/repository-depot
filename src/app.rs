@@ -197,6 +197,7 @@ impl App {
             },
             Event::ImportSearching => self.repos.import_searching(),
             Event::ImportPreview(result) => self.repos.import_preview(result),
+            Event::ImportUrlFinished(result) => self.repos.import_url_finished(result),
         }
     }
 
@@ -236,6 +237,7 @@ impl App {
             ReposAction::PreviewImport { folder, paths } => {
                 self.backend.send(Command::PreviewImport { folder, paths });
             }
+            ReposAction::ImportUrl(url) => self.backend.send(Command::ImportUrl(url)),
             ReposAction::Import(moves) => self.backend.send(Command::Import(moves)),
             ReposAction::Tags(action) => self.handle_tags_action(action),
             ReposAction::Open {
@@ -432,6 +434,10 @@ fn log_entries(event: &Event, logged_last_sync: &mut bool) -> Vec<Entry> {
         | Event::TagActionFailed(message)
         | Event::LaunchFailed(message) => Entry::error(message),
         Event::ImportPreview(Err(e)) => Entry::error("Couldn't plan the import").detail(e),
+        Event::ImportUrlFinished(Ok(message)) => Entry::info(message),
+        Event::ImportUrlFinished(Err(e)) => {
+            Entry::error("Couldn't import the repository").detail(e)
+        }
         _ => return entries,
     };
     entries.push(entry);

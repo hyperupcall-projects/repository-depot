@@ -10,7 +10,7 @@ use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
 use super::{Event, Shared, lock, start_run, with_db};
-use crate::db::Source;
+use crate::db::{RepoMeta, Source};
 use crate::git;
 use crate::github::sync::{self, Lookup, RestCheck, SyncRequest};
 use crate::jobs::{RunSpec, Target, TargetStatus};
@@ -104,14 +104,32 @@ pub(super) async fn refresh_catalog(shared: &Shared) {
     }
 }
 
+pub(super) async fn import_url(shared: &Shared, url: &str) -> Result<String> {
+    let repo = git::remote_url::parse_github_repo_url(url).ok_or_else(|| {
+        anyhow!("Enter a GitHub repository URL, such as https://github.com/owner/repo.")
+    })?;
+    let http = http(shared)?;
+    let token = github_token().await?;
+    let meta = sync::look_up_repo(http, &token, &repo.owner, &repo.name)
+        .await?
+        .ok_or_else(|| anyhow!("GitHub couldn't find {} with your token.", repo.full_name()))?;
+    let name = store_manual_repo(shared, meta).await?;
+    Ok(format!("Imported {name}."))
+}
+
+async fn store_manual_repo(shared: &Shared, meta: RepoMeta) -> Result<String> {
+    let name = meta.full_name();
+    with_db(shared, move |db| db.add_manual_repo(&meta)).await?;
+    Ok(name)
+}
+
 /// Adds a repo or owner by hand. Returns a message, and whether a sync is needed to fetch repos.
 pub(super) async fn add_manual(shared: &Shared, text: String) -> Result<(String, bool)> {
     let http = http(shared)?;
     let token = github_token().await?;
     match sync::look_up(http, &token, &text).await? {
         Lookup::Repo(meta) => {
-            let name = meta.full_name();
-            with_db(shared, move |db| db.add_manual_repo(&meta)).await?;
+            let name = store_manual_repo(shared, meta).await?;
             Ok((format!("Added {name}."), false))
         }
         Lookup::Owner(login) => {

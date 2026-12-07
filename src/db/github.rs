@@ -49,7 +49,7 @@ impl Source {
             Source::OrgMember => "org",
             Source::Collaborator => "collaborator",
             Source::Contributed => "contributed",
-            Source::ManualRepo => "added",
+            Source::ManualRepo => "Manual",
             Source::ManualOwner => "added owner",
         }
     }
@@ -551,6 +551,10 @@ impl Db {
             }
         }
         for list in sources.values_mut() {
+            // Keep the manual entry in the database as a fallback if discovery stops listing it.
+            if list.len() > 1 {
+                list.retain(|source| *source != Source::ManualRepo);
+            }
             list.sort();
         }
         let listed = |id: &i64| sources.contains_key(id);
@@ -960,6 +964,32 @@ mod tests {
             db.manual_repos().unwrap(),
             [("someone".into(), "tool".into())]
         );
+    }
+
+    #[test]
+    fn manual_source_is_a_fallback_for_discovery() {
+        let mut db = Db::open_in_memory().unwrap();
+        let repo = meta("M", "someone", "tool");
+        db.add_manual_repo(&repo).unwrap();
+        let imported = db.catalog().unwrap().inbox.remove(0);
+        assert_eq!(imported.sources, [Source::ManualRepo]);
+
+        db.apply_sync(&[fetched(
+            repo.clone(),
+            &[Source::OrgMember, Source::Contributed],
+        )])
+        .unwrap();
+        db.add_manual_repo(&repo).unwrap();
+        let catalog = db.catalog().unwrap();
+        assert_eq!(catalog.inbox.len(), 1);
+        assert_eq!(catalog.inbox[0].id, imported.id);
+        assert_eq!(
+            catalog.inbox[0].sources,
+            [Source::OrgMember, Source::Contributed]
+        );
+
+        db.apply_sync(&[]).unwrap();
+        assert_eq!(db.catalog().unwrap().inbox[0].sources, [Source::ManualRepo]);
     }
 
     #[test]

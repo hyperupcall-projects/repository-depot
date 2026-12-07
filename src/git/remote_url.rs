@@ -44,6 +44,21 @@ pub fn parse(url: &str, github_aliases: &[String]) -> Option<RemoteUrl> {
     })
 }
 
+/// Parses a GitHub repository link or clone URL entered in the Import tab.
+pub fn parse_github_repo_url(url: &str) -> Option<RemoteUrl> {
+    let parsed = parse(url.trim().split(['?', '#']).next()?, &[])?;
+    let valid_owner = parsed
+        .owner
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
+    let valid_name = !matches!(parsed.name.as_str(), "." | "..")
+        && parsed
+            .name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    (parsed.is_github() && valid_owner && valid_name).then_some(parsed)
+}
+
 fn split_host_and_path(url: &str) -> Option<(&str, &str)> {
     if let Some((scheme, rest)) = url.split_once("://") {
         let scheme = scheme.to_ascii_lowercase();
@@ -94,6 +109,26 @@ mod tests {
 
     fn p(url: &str) -> Option<RemoteUrl> {
         parse(url, &["github-work".to_owned()])
+    }
+
+    #[test]
+    fn github_import_url_requires_a_repository() {
+        for url in [
+            " https://github.com/Someone/site.io/?tab=readme#readme ",
+            "git@github.com:Someone/site.io.git",
+        ] {
+            assert_eq!(parse_github_repo_url(url), gh("Someone", "site.io"));
+        }
+        for url in [
+            "someone/site.io",
+            "https://github.com/someone",
+            "https://github.com/someone/site.io/issues",
+            "https://github.com/someone/..",
+            "https://github.com/someone/site io",
+            "https://github.com.example.com/someone/site.io",
+        ] {
+            assert_eq!(parse_github_repo_url(url), None, "{url}");
+        }
     }
 
     #[test]

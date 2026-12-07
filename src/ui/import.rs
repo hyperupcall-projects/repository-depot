@@ -1,4 +1,4 @@
-//! The Import view: find repos in a folder, preview where they'll go, then move them.
+//! The Import view: add a GitHub repository or move local repositories into the clone root.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -12,6 +12,9 @@ use crate::git::import::ImportPreview;
 use crate::ui::repos::ReposAction;
 
 pub struct ImportPage {
+    repo_url: String,
+    importing_url: bool,
+    url_result: Option<Result<String, String>>,
     pub folder: String,
     searching: bool,
     preview: Option<Result<ImportPreview, String>>,
@@ -23,6 +26,9 @@ pub struct ImportPage {
 impl ImportPage {
     pub fn new() -> Self {
         Self {
+            repo_url: String::new(),
+            importing_url: false,
+            url_result: None,
             folder: String::new(),
             searching: false,
             preview: None,
@@ -48,12 +54,59 @@ impl ImportPage {
         self.preview = Some(preview);
     }
 
+    pub fn url_finished(&mut self, result: Result<String, String>) {
+        self.importing_url = false;
+        if result.is_ok() {
+            self.repo_url.clear();
+        }
+        self.url_result = Some(result);
+    }
+
+    fn show_url_import(&mut self, ui: &mut egui::Ui, action: &mut Option<ReposAction>) {
+        ui.horizontal_wrapped(|ui| {
+            let label = ui.label("GitHub repository URL");
+            let field = ui
+                .add_enabled(
+                    !self.importing_url,
+                    egui::TextEdit::singleline(&mut self.repo_url)
+                        .hint_text("https://github.com/owner/repo")
+                        .desired_width(380.0),
+                )
+                .labelled_by(label.id);
+            let can_import = !self.importing_url && !self.repo_url.trim().is_empty();
+            let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if (ui
+                .add_enabled(can_import, egui::Button::new("Import repository"))
+                .clicked()
+                || entered)
+                && can_import
+            {
+                self.importing_url = true;
+                self.url_result = None;
+                *action = Some(ReposAction::ImportUrl(self.repo_url.trim().to_owned()));
+            }
+        });
+        if self.importing_url {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.label("Importing from GitHub…");
+            });
+        } else if let Some(result) = &self.url_result {
+            match result {
+                Ok(message) => ui.label(message),
+                Err(error) => ui.colored_label(ui.visuals().error_fg_color, error),
+            };
+        }
+    }
+
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
         default_remote: &str,
         action: &mut Option<ReposAction>,
     ) {
+        self.show_url_import(ui, action);
+        ui.separator();
         ui.weak(
             "Moves git repos into the clone root's layout. They're moved, not copied, unless \
              they're on another disk.",

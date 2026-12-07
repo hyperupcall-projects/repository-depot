@@ -62,6 +62,7 @@ pub enum ReposAction {
         folder: Option<PathBuf>,
         paths: Vec<PathBuf>,
     },
+    ImportUrl(String),
     Import(Vec<ImportMove>),
     /// Tag changes, for a clone from its details or for the selected rows.
     Tags(TagsAction),
@@ -524,6 +525,10 @@ impl ReposPage {
 
     pub fn import_preview(&mut self, preview: Result<ImportPreview, String>) {
         self.import.set_preview(preview);
+    }
+
+    pub fn import_url_finished(&mut self, result: Result<String, String>) {
+        self.import.url_finished(result);
     }
 
     /// A folder was picked for Import: show it there (the app starts the search).
@@ -4042,6 +4047,45 @@ mod tests {
             skipped: vec![("/home/someone/old/wt".into(), "a linked worktree".into())],
             truncated: false,
         }
+    }
+
+    #[test]
+    fn import_url_adds_a_manual_repository_to_all_repositories() {
+        use egui::accesskit::Role;
+
+        let mut h = harness(Harness::builder());
+        h.state_mut().0.view = View::Import;
+        h.run();
+        let url = "https://github.com/someone/tool";
+        h.get_by_role_and_label(Role::TextInput, "GitHub repository URL")
+            .focus();
+        h.run();
+        h.get_by_role_and_label(Role::TextInput, "GitHub repository URL")
+            .type_text(url);
+        h.run();
+        h.get_by_label("Import repository").click();
+        h.run_steps(3);
+        assert_eq!(h.state().1, [ReposAction::ImportUrl(url.into())]);
+        assert!(h.query_by_label("Importing from GitHub…").is_some());
+
+        let mut db = crate::db::Db::open_in_memory().unwrap();
+        db.add_manual_repo(&crate::db::RepoMeta {
+            node_id: "M".into(),
+            owner: "someone".into(),
+            name: "tool".into(),
+            ..Default::default()
+        })
+        .unwrap();
+        h.state_mut().0.set_catalog(db.catalog().unwrap());
+        h.state_mut()
+            .0
+            .import_url_finished(Ok("Imported someone/tool.".into()));
+        h.run();
+        assert!(h.query_by_label("Imported someone/tool.").is_some());
+        show_remote_only(&mut h);
+        h.run();
+        assert!(h.query_by_label("someone/tool").is_some());
+        assert!(h.query_by_label("Manual").is_some());
     }
 
     #[test]
