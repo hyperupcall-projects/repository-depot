@@ -6,6 +6,7 @@ pub mod repos;
 pub mod runner;
 pub mod selection;
 pub mod settings;
+pub mod style;
 pub mod tags;
 
 use std::cmp::Ordering;

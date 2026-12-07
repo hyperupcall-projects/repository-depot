@@ -814,7 +814,7 @@ impl ReposPage {
         catalog: Option<&Catalog>,
         action: &mut Option<ReposAction>,
     ) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let count = |n: usize| thousands(n as u64);
             let repos = repository_count(catalog, scan_result(result));
             ui.selectable_value(
@@ -843,6 +843,7 @@ impl ReposPage {
             ui.selectable_value(&mut self.view, View::Tags, "Tags");
             ui.selectable_value(&mut self.view, View::Import, "Import");
 
+            keep_together(ui, 200.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(self.scanning.is_none(), egui::Button::new("Rescan"))
@@ -899,7 +900,8 @@ impl ReposPage {
                 self.filter.controls(ui, &self.languages, ignored_hover);
                 if matches!(self.view, View::All | View::Ignored) {
                     ui.separator();
-                    keep_together(ui, 225.0);
+                    let width = if self.any_filter() { 340.0 } else { 225.0 };
+                    keep_together(ui, width);
                     self.tag_filter_field(ui, cx, (scan, catalog));
                 }
                 self.clear_filters_button(ui);
@@ -2759,6 +2761,7 @@ mod tests {
     }
 
     fn harness<'a>(builder: egui_kittest::HarnessBuilder<State>) -> Harness<'a, State> {
+        let builder = builder.with_context_setup(crate::ui::style::install);
         let mut page = ReposPage::new();
         page.show_remote = false;
         page.scan_finished(Ok(synced_scan()));
@@ -3739,6 +3742,7 @@ mod tests {
 
         use crate::tags::CloneFacts;
 
+        let builder = builder.with_context_setup(crate::ui::style::install);
         let set = |tags: &[&str]| {
             tags.iter()
                 .map(|t| (*t).to_owned())
@@ -4394,6 +4398,7 @@ mod tests {
         use egui::accesskit::Role;
 
         let mut h = harness(Harness::builder());
+        h.set_size(egui::vec2(1440.0, 560.0));
         h.state_mut().0.show_remote = true;
         h.state_mut().0.filter.text = "react".into();
         h.run();
@@ -4410,6 +4415,15 @@ mod tests {
         assert!(tags.bottom() < remote.top() && clear.bottom() < remote.top());
         assert!(remote.right() < local.left() && local.right() < branch.left());
         assert!(branch.bottom() < header.top());
+
+        h.set_size(egui::vec2(700.0, 560.0));
+        h.run();
+        let import = h.get_by_label("Import").rect();
+        let sync = h.get_by_label("Sync with GitHub").rect();
+        let tags = h.get_by_role_and_label(Role::TextInput, "Tags").rect();
+        let clear = h.get_by_label("Clear filters").rect();
+        assert!(import.bottom() <= sync.top());
+        assert!(tags.right() < clear.left() && tags.y_range().intersects(clear.y_range()));
 
         // Import has none.
         h.get_by_label("Import").click();
@@ -4476,7 +4490,7 @@ mod tests {
             return;
         };
         std::fs::create_dir_all(&dir).unwrap();
-        let mut h = tags_harness(Harness::builder().wgpu());
+        let mut h = tags_harness(Harness::builder().with_theme(egui::Theme::Light).wgpu());
         h.state_mut().0.show_remote = true;
         h.run();
         h.render()

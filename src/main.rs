@@ -45,6 +45,7 @@ fn main() -> anyhow::Result<()> {
         "Repository Depot",
         options,
         Box::new(move |cc| {
+            ui::style::install(&cc.egui_ctx);
             system_theme.set_context(cc.egui_ctx.clone());
             let backend =
                 backend::Backend::start(cc.egui_ctx.clone(), paths.clone(), config.clone());

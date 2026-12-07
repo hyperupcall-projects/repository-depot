@@ -97,6 +97,7 @@ fn finished_run(command: &str, targets: Vec<Target>, colors: bool) -> Arc<Run> {
 type State = (RunnerPage, Vec<CloneInfo>, Config, Vec<RunnerAction>);
 
 fn harness<'a>(builder: egui_kittest::HarnessBuilder<State>, state: State) -> Harness<'a, State> {
+    let builder = builder.with_context_setup(crate::ui::style::install);
     builder.with_size([1400.0, 640.0]).build_ui_state(
         |ui, (page, clones, config, actions): &mut State| {
             egui::CentralPanel::default_margins().show(ui, |ui| {
@@ -422,7 +423,7 @@ fn ui_shots() {
     page.command = "git status --short".into();
     page.run_started(run, None);
     let mut h = harness(
-        Harness::builder().wgpu(),
+        Harness::builder().with_theme(egui::Theme::Light).wgpu(),
         (page, clones, Config::default(), Vec::new()),
     );
     h.state_mut().0.tabs[0].search = "src".into();

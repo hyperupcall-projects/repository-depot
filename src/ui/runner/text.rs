@@ -27,11 +27,15 @@ pub fn line_job(
     let font = egui::TextStyle::Monospace.resolve(ui.style());
     let base = match line.stream {
         Stream::Stdout => visuals.text_color(),
-        Stream::Stderr => visuals.error_fg_color.gamma_multiply(0.85),
+        Stream::Stderr => visuals.error_fg_color,
     };
     let match_bg = match highlight {
-        Highlight::Current => visuals.warn_fg_color.gamma_multiply(0.45),
-        _ => visuals.selection.bg_fill.gamma_multiply(0.7),
+        Highlight::Current => visuals
+            .panel_fill
+            .lerp_to_gamma(visuals.warn_fg_color, 0.20),
+        _ => visuals
+            .panel_fill
+            .lerp_to_gamma(visuals.selection.bg_fill, 0.65),
     };
 
     let text = line.text.as_str();
@@ -172,7 +176,7 @@ pub fn success_color(ui: &egui::Ui) -> Color32 {
     if ui.visuals().dark_mode {
         Color32::from_rgb(110, 200, 120)
     } else {
-        Color32::from_rgb(20, 130, 50)
+        Color32::from_rgb(18, 101, 45)
     }
 }
 

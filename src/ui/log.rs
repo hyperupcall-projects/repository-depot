@@ -299,6 +299,7 @@ mod tests {
 
     /// A status bar with the log on its right, and something to click behind the sidebar.
     fn harness<'a>(builder: egui_kittest::HarnessBuilder<LogView>) -> Harness<'a, LogView> {
+        let builder = builder.with_context_setup(crate::ui::style::install);
         builder.with_size([900.0, 420.0]).build_ui_state(
             |ui, log: &mut LogView| {
                 egui::Panel::bottom("status").show(ui, |ui| {
