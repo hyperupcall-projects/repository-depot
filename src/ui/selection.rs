@@ -7,6 +7,7 @@
 //! selects every row shown, and Escape deselects them all.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 use eframe::egui;
 
@@ -18,20 +19,23 @@ use crate::ui::repos::ReposAction;
 use crate::ui::tags::TagsAction;
 use crate::ui::{plural, thousands};
 
-/// The selected rows of one view, by ID (a clone's or a repo's, depending on the view).
-#[derive(Debug, Default)]
-pub struct Selection {
-    ids: HashSet<i64>,
+/// The selected rows of one view, by row ID.
+#[derive(Debug)]
+pub struct Selection<Id = i64> {
+    ids: HashSet<Id>,
     /// Where Shift-click ranges start: the row last clicked without Shift.
-    anchor: Option<i64>,
+    anchor: Option<Id>,
 }
 
-impl Selection {
+impl<Id: Copy + Eq + Hash> Selection<Id> {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            ids: HashSet::new(),
+            anchor: None,
+        }
     }
 
-    pub fn contains(&self, id: i64) -> bool {
+    pub fn contains(&self, id: Id) -> bool {
         self.ids.contains(&id)
     }
 
@@ -48,18 +52,18 @@ impl Selection {
         self.anchor = None;
     }
 
-    pub fn select_only(&mut self, id: i64) {
+    pub fn select_only(&mut self, id: Id) {
         self.ids.clear();
         self.ids.insert(id);
         self.anchor = Some(id);
     }
 
-    pub fn select_all(&mut self, ids: &[i64]) {
+    pub fn select_all(&mut self, ids: &[Id]) {
         self.ids.extend(ids.iter().copied());
     }
 
     /// The selected ID, when exactly one row is selected.
-    pub fn single(&self) -> Option<i64> {
+    pub fn single(&self) -> Option<Id> {
         match self.ids.len() {
             1 => self.ids.iter().next().copied(),
             _ => None,
@@ -68,16 +72,21 @@ impl Selection {
 
     /// Keeps only the rows in `shown`, so what's selected is always on screen and an action
     /// never reaches a row the filters hide.
-    pub fn retain(&mut self, shown: &[i64]) {
+    pub fn retain(&mut self, shown: &[Id]) {
         if self.is_empty() {
             return;
         }
-        let shown: HashSet<i64> = shown.iter().copied().collect();
-        self.ids.retain(|id| shown.contains(id));
+        let shown: HashSet<Id> = shown.iter().copied().collect();
+        self.retain_where(|id| shown.contains(id));
+    }
+
+    pub fn retain_where(&mut self, keep: impl Fn(&Id) -> bool) {
+        self.ids.retain(&keep);
+        self.anchor = self.anchor.filter(keep);
     }
 
     /// The selected IDs in the order of `order` (the rows top to bottom), each once.
-    pub fn in_order(&self, order: &[i64]) -> Vec<i64> {
+    pub fn in_order(&self, order: &[Id]) -> Vec<Id> {
         let mut seen = HashSet::new();
         order
             .iter()
@@ -88,7 +97,7 @@ impl Selection {
 
     /// A click on row `index` of `order`, the IDs of the rows shown from top to bottom. (An ID
     /// can be in `order` more than once, as a clone with two problems is in Problems.)
-    pub fn click(&mut self, order: &[i64], index: usize, modifiers: egui::Modifiers) {
+    pub fn click(&mut self, order: &[Id], index: usize, modifiers: egui::Modifiers) {
         let Some(&id) = order.get(index) else { return };
         // Ctrl on Linux and Windows, Cmd on macOS.
         let adding = modifiers.command;
@@ -115,7 +124,7 @@ impl Selection {
     }
 
     /// Applies a click on the row at `index`, if `response` was clicked.
-    pub fn handle(&mut self, response: &egui::Response, order: &[i64], index: usize) {
+    pub fn handle(&mut self, response: &egui::Response, order: &[Id], index: usize) {
         if response.clicked() {
             // The keys held at the click itself, rather than by the end of the frame.
             let modifiers = response.ctx.input(|i| {
@@ -138,7 +147,7 @@ impl Selection {
 }
 
 /// Where `id` is in `order`, taking the place closest to `index` if it's there more than once.
-fn nearest(order: &[i64], id: i64, index: usize) -> Option<usize> {
+fn nearest<Id: Eq>(order: &[Id], id: Id, index: usize) -> Option<usize> {
     order
         .iter()
         .enumerate()
@@ -188,21 +197,29 @@ pub fn selectable_row(
 /// What the selected rows stand for.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Targets {
-    /// The clones to open or run a command in: the selected rows in Local Clones and Problems,
-    /// and the clones of the selected repos in the views that list repos.
-    pub clone_ids: Vec<i64>,
-    /// The selected repos, in the views that list repos (Remote List, Ignored, Forks).
-    pub repo_ids: Vec<i64>,
+    /// Clones to open, run on, or remove a tag from, including clones of selected repos.
+    clone_ids: Vec<i64>,
+    /// Selected repos, which are tagged by repo ID.
+    repo_ids: Vec<i64>,
+    /// Selected clone rows, which are tagged by clone ID.
+    tag_clone_ids: Vec<i64>,
     /// Selected repos without a clone, which can be tagged but not opened or run on.
-    pub not_cloned: usize,
+    not_cloned: usize,
 }
 
 impl Targets {
     /// The rows are clones.
     pub fn clones(clone_ids: Vec<i64>) -> Self {
+        Self::mixed(clone_ids, Vec::new())
+    }
+
+    /// In the combined list, every remote row is a repository without a local clone.
+    pub fn mixed(clone_ids: Vec<i64>, repo_ids: Vec<i64>) -> Self {
         Self {
+            tag_clone_ids: clone_ids.clone(),
             clone_ids,
-            ..Self::default()
+            not_cloned: repo_ids.len(),
+            repo_ids,
         }
     }
 
@@ -229,11 +246,8 @@ impl Targets {
             clone_ids,
             repo_ids,
             not_cloned,
+            ..Self::default()
         }
-    }
-
-    fn rows_are_repos(&self) -> bool {
-        !self.repo_ids.is_empty()
     }
 }
 
@@ -242,21 +256,29 @@ impl Targets {
 pub enum Rows {
     Clones,
     Repos,
+    Mixed,
 }
 
 impl Rows {
     /// `"1 clone"`, `"3 repos"`.
-    fn count(self, n: usize) -> String {
+    fn count(self, n: usize, targets: &Targets) -> String {
         match self {
             Rows::Clones => plural(n, "clone", "clones"),
             Rows::Repos => plural(n, "repo", "repos"),
+            Rows::Mixed if targets.repo_ids.is_empty() => Rows::Clones.count(n, targets),
+            Rows::Mixed if targets.tag_clone_ids.is_empty() => Rows::Repos.count(n, targets),
+            Rows::Mixed => format!(
+                "{} and {}",
+                plural(targets.tag_clone_ids.len(), "clone", "clones"),
+                plural(targets.repo_ids.len(), "remote repo", "remote repos"),
+            ),
         }
     }
 
     fn many(self) -> &'static str {
         match self {
             Rows::Clones => "clones",
-            Rows::Repos => "repos",
+            Rows::Repos | Rows::Mixed => "repos",
         }
     }
 }
@@ -280,8 +302,7 @@ pub type Part<'a> = Box<dyn FnOnce(&mut egui::Ui, &mut Option<ReposAction>) + 'a
 /// What a view adds to the panel besides opening, running and tagging.
 #[derive(Default)]
 pub struct Extras<'a> {
-    /// The view's own buttons (Clone, Ignore, …), first under Actions. Using one clears the
-    /// selection, since those rows leave the list.
+    /// The view's own buttons (Clone, Ignore, …), first under Actions.
     pub buttons: Option<Part<'a>>,
     /// Under Tags, above the Tag field: the tags of the one row selected.
     pub tags: Option<Part<'a>>,
@@ -365,7 +386,7 @@ impl SelectionPanel {
     }
 
     /// Keeps only the rows shown (`shown`, top to bottom), then applies Ctrl+A or Escape.
-    pub fn update(&mut self, selection: &mut Selection, shown: &[i64]) {
+    pub fn update<Id: Copy + Eq + Hash>(&mut self, selection: &mut Selection<Id>, shown: &[Id]) {
         selection.retain(shown);
         match self.key.take() {
             Some(SelectionKey::All) => selection.select_all(shown),
@@ -389,10 +410,10 @@ impl SelectionPanel {
 
     /// The panel, on the right of `ui`, when it's open. Call it before drawing the list, which
     /// gets the rest of the width. `shown` is the IDs of the rows shown, top to bottom.
-    pub fn show(
+    pub fn show<Id: Copy + Eq + Hash>(
         &mut self,
         ui: &mut egui::Ui,
-        (selection, shown): (&mut Selection, &[i64]),
+        (selection, shown): (&mut Selection<Id>, &[Id]),
         targets: &Targets,
         cx: &PanelContext<'_>,
         extras: Extras<'_>,
@@ -417,17 +438,17 @@ impl SelectionPanel {
     }
 
     /// Returns true when Hide was clicked.
-    fn contents(
+    fn contents<Id: Copy + Eq + Hash>(
         &mut self,
         ui: &mut egui::Ui,
-        (selection, shown): (&mut Selection, &[i64]),
+        (selection, shown): (&mut Selection<Id>, &[Id]),
         targets: &Targets,
         cx: &PanelContext<'_>,
         extras: Extras<'_>,
         action: &mut Option<ReposAction>,
     ) -> bool {
         let count = selection.len();
-        let unique = shown.iter().copied().collect::<HashSet<i64>>().len();
+        let unique = shown.iter().copied().collect::<HashSet<Id>>().len();
         let group = cx.tag_group.filter(|_| count > 0 && count == unique);
         let shortcut = |shortcut| ui.ctx().format_shortcut(&shortcut);
         let (select_all_key, deselect_key) = (shortcut(SELECT_ALL), shortcut(DESELECT));
@@ -435,11 +456,7 @@ impl SelectionPanel {
         let mut hide = false;
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            ui.heading(match count {
-                0 => "Nothing selected".to_owned(),
-                n => format!("{} selected", cx.rows.count(n)),
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
                 hide = ui
                     .button("Hide")
                     .on_hover_text(
@@ -447,6 +464,13 @@ impl SelectionPanel {
                          list shows it again.",
                     )
                     .clicked();
+                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                    let heading = match count {
+                        0 => "Nothing selected".to_owned(),
+                        n => format!("{} selected", cx.rows.count(n, targets)),
+                    };
+                    ui.add(egui::Label::new(egui::RichText::new(heading).heading()).wrap());
+                });
             });
         });
         ui.horizontal_wrapped(|ui| {
@@ -478,15 +502,10 @@ impl SelectionPanel {
 
         section(ui, "Actions");
         if let Some(buttons) = extras.buttons {
-            let mut view_action = None;
-            ui.horizontal_wrapped(|ui| buttons(ui, &mut view_action));
-            if let Some(view_action) = view_action {
-                *action = Some(view_action);
-                selection.clear();
-            }
+            ui.horizontal_wrapped(|ui| buttons(ui, action));
         }
         ui.horizontal_wrapped(|ui| self.open_and_run(ui, targets, (count, group), cx, action));
-        self.confirm_open(ui, action);
+        self.confirm_open(ui, &targets.clone_ids, action);
 
         section(ui, "Tags");
         if let Some(tags) = extras.tags {
@@ -603,16 +622,31 @@ impl SelectionPanel {
             });
         }
         if targets.not_cloned > 0 && !clones.is_empty() {
-            ui.weak(format!("· {} not cloned", targets.not_cloned))
-                .on_hover_text("Repos that aren't cloned are left out of opening and running");
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(format!("· {} not cloned", targets.not_cloned)).weak(),
+                )
+                .wrap_mode(egui::TextWrapMode::Extend),
+            )
+            .on_hover_text("Repos that aren't cloned are left out of opening and running");
         }
     }
 
     /// "Open each" over the limit asks first.
-    fn confirm_open(&mut self, ui: &mut egui::Ui, action: &mut Option<ReposAction>) {
+    fn confirm_open(
+        &mut self,
+        ui: &mut egui::Ui,
+        selected_clones: &[i64],
+        action: &mut Option<ReposAction>,
+    ) {
         let Some((launcher, ids)) = self.pending_open.clone() else {
             return;
         };
+        if ids.len() != selected_clones.len() || !ids.iter().all(|id| selected_clones.contains(id))
+        {
+            self.pending_open = None;
+            return;
+        }
         ui.colored_label(
             ui.visuals().warn_fg_color,
             format!("Open {} windows in {launcher}?", ids.len()),
@@ -658,26 +692,15 @@ impl SelectionPanel {
             Err(e) => e.clone(),
             Ok(_) => String::new(),
         };
-        let add_hover = if targets.rows_are_repos() {
-            "Tag the selected repos; a repo keeps its tags once it's cloned"
-        } else {
-            "Tag the selected clones"
-        };
         // Tagging keeps the selection, so several tags can go on the same rows.
         let add = ui
             .add_enabled(enabled, egui::Button::new("Add tag"))
-            .on_hover_text(add_hover)
+            .on_hover_text("Tag the selected rows. Remote repos keep their tags when cloned.")
             .on_disabled_hover_text(&why_not)
             .clicked();
         if (add || entered) && enabled {
-            // A clone shows its repo's tags as its own, so tagging a repo tags its clones.
-            let clone_ids = if targets.rows_are_repos() {
-                Vec::new()
-            } else {
-                targets.clone_ids.clone()
-            };
             *action = Some(ReposAction::Tags(TagsAction::AddTag {
-                clone_ids,
+                clone_ids: targets.tag_clone_ids.clone(),
                 repo_ids: targets.repo_ids.clone(),
                 tag: std::mem::take(&mut self.tag_name),
             }));
@@ -808,6 +831,7 @@ mod tests {
                 clone_ids: vec![2, 3, 1],
                 repo_ids: vec![20, 30, 10],
                 not_cloned: 1,
+                tag_clone_ids: vec![],
             }
         );
         assert_eq!(Targets::repos(Vec::new(), &clones), Targets::default());

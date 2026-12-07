@@ -1,6 +1,6 @@
-//! The Repositories tab: the Remote List, Ignored and Forks lists from GitHub, local clones
-//! with their status, a Problems view, the tag rules, and Import.
+//! The Repositories tab: local clones and GitHub repos, Ignored, Forks, Problems, Tags and Import.
 
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -9,7 +9,7 @@ use egui_extras::{Column, TableBuilder};
 
 use crate::backend::{ImportMove, LauncherInfo, SyncReport};
 use crate::db::github::RepoSummary;
-use crate::db::{Catalog, ForkDecision};
+use crate::db::{Catalog, ForkDecision, RepoRow};
 use crate::git::import::ImportPreview;
 use crate::git::scan::{CloneInfo, MainRemote, Problem, ScanResult};
 use crate::git::status::Status;
@@ -19,13 +19,13 @@ use crate::tags::{CloneFacts, Rule, TagCount, TagIndex};
 use crate::ui::filter::{Filter, Item, keep_together};
 use crate::ui::import::ImportPage;
 use crate::ui::remote_list::{
-    self, ForkShow, ForksContext, ForksState, ListContext, ListKind, ListState, SourceFilter,
+    self, ForkShow, ForksContext, ForksState, SortKey as RepoColumn, SourceFilter,
 };
 use crate::ui::selection::{
     Extras, PanelContext, Rows, Selection, SelectionPanel, Targets, selectable_row,
 };
 use crate::ui::tags::{TagsAction, TagsContext, TagsPage, tag_summary};
-use crate::ui::{sort_header, thousands};
+use crate::ui::{present_first, sort_header, thousands};
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReposAction {
@@ -99,8 +99,7 @@ pub struct ReposContext<'a> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
-    RemoteList,
-    LocalClones,
+    All,
     Ignored,
     Forks,
     Problems,
@@ -111,8 +110,7 @@ enum View {
 impl View {
     fn title(self) -> &'static str {
         match self {
-            View::RemoteList => "Remote List",
-            View::LocalClones => "Local Clones",
+            View::All => "All Repositories",
             View::Ignored => "Ignored",
             View::Forks => "Forks",
             View::Problems => "Problems",
@@ -169,6 +167,70 @@ enum SortKey {
     Branch,
     Changes,
     Sync,
+    Stash,
+    Tags,
+    Problems,
+    Remote(RepoColumn),
+}
+
+impl SortKey {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Name => "Repository",
+            Self::Folder => "Folder",
+            Self::Branch => "Branch",
+            Self::Changes => "Changes",
+            Self::Sync => "Sync",
+            Self::Stash => "Stash",
+            Self::Tags => "Tags",
+            Self::Problems => "Problems",
+            Self::Remote(key) => key.title(),
+        }
+    }
+
+    fn column(self) -> Column {
+        let (width, min) = match self {
+            Self::Name => (245.0, 135.0),
+            Self::Folder | Self::Tags | Self::Remote(RepoColumn::Sources) => (135.0, 70.0),
+            Self::Branch => (100.0, 60.0),
+            Self::Changes | Self::Sync | Self::Remote(RepoColumn::Stars) => (65.0, 55.0),
+            Self::Stash => (50.0, 45.0),
+            Self::Problems | Self::Remote(RepoColumn::Description) => (160.0, 110.0),
+            Self::Remote(_) => (100.0, 75.0),
+        };
+        Column::initial(width)
+            .at_least(min)
+            .clip(true)
+            .resizable(true)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum RowId {
+    Clone(i64),
+    Remote(i64),
+}
+
+#[derive(Clone, Copy)]
+enum RepositoryRow<'a> {
+    Clone(&'a CloneInfo),
+    Remote(&'a RepoRow),
+}
+
+impl RepositoryRow<'_> {
+    fn id(self) -> RowId {
+        match self {
+            Self::Clone(clone) => RowId::Clone(clone.id),
+            Self::Remote(repo) => RowId::Remote(repo.id),
+        }
+    }
+
+    fn name(self) -> String {
+        match self {
+            Self::Clone(clone) => clone.display_name(),
+            Self::Remote(repo) => repo.full_name(),
+        }
+    }
 }
 
 /// Problem groups, in the order the Problems view shows them.
@@ -307,13 +369,31 @@ const MISSING_HELP: &str = "An earlier scan found these, but their folder is gon
 const STRAYS_HELP: &str = "Folders under the clone root that aren't git repos. Only \
     <letter>/<name> is scanned, so repos deeper inside these aren't seen; Import can find them.";
 
+struct RepositoryList {
+    selection: Selection<RowId>,
+    sort: SortKey,
+    descending: bool,
+}
+
+impl RepositoryList {
+    fn new() -> Self {
+        Self {
+            selection: Selection::new(),
+            sort: SortKey::Name,
+            descending: false,
+        }
+    }
+}
+
 pub struct ReposPage {
     view: View,
     /// The search, language and hide toggles every view but Tags and Import shares.
     filter: Filter,
-    /// A tag query for the Remote List, Ignored and Local Clones, like `work AND NOT old`.
+    /// A tag query for All Repositories and Ignored, like `work AND NOT old`.
     tag_filter: String,
-    /// Remote List and Ignored: only repos from this source.
+    show_remote: bool,
+    show_local: bool,
+    /// Only remote or ignored repos from this source.
     source: SourceFilter,
     /// Local Clones: which clones to list.
     show: Show,
@@ -325,13 +405,10 @@ pub struct ReposPage {
     problem_show: ProblemShow,
     /// Every language a synced repo has, for the language menu.
     languages: Vec<String>,
-    sort: SortKey,
-    descending: bool,
-    /// Local Clones' selection, by clone ID. With one clone selected, the panel has its details.
-    clones_selection: Selection,
+    repositories: RepositoryList,
     /// Problems' selection, by clone ID.
     problems_selection: Selection,
-    /// A link chose a clone to show in Local Clones: if the view's own filters hide it, they
+    /// A link chose a clone to show in All Repositories: if the view's own filters hide it, they
     /// are cleared.
     reveal: bool,
     /// On the right of each list but Tags and Import, for acting on the selection.
@@ -344,8 +421,7 @@ pub struct ReposPage {
     /// `Some(latest progress message)` while a sync runs.
     syncing: Option<String>,
     catalog: Option<Catalog>,
-    remote: ListState,
-    ignored: ListState,
+    ignored: RepositoryList,
     /// Repo IDs with a clone run in progress.
     cloning: HashSet<i64>,
     forks: ForksState,
@@ -360,18 +436,18 @@ pub struct ReposPage {
 impl ReposPage {
     pub fn new() -> Self {
         Self {
-            view: View::LocalClones,
+            view: View::All,
             filter: Filter::new(),
             tag_filter: String::new(),
+            show_remote: true,
+            show_local: true,
             source: SourceFilter::Any,
             show: Show::All,
             branch: String::new(),
             fork_show: ForkShow::All,
             problem_show: ProblemShow::All,
             languages: Vec::new(),
-            sort: SortKey::Name,
-            descending: false,
-            clones_selection: Selection::new(),
+            repositories: RepositoryList::new(),
             problems_selection: Selection::new(),
             reveal: false,
             panel: SelectionPanel::new(),
@@ -381,8 +457,7 @@ impl ReposPage {
             notice: None,
             syncing: None,
             catalog: None,
-            remote: ListState::new(),
-            ignored: ListState::new(),
+            ignored: RepositoryList::new(),
             cloning: HashSet::new(),
             forks: ForksState::new(),
             ignored_repos: HashSet::new(),
@@ -409,12 +484,22 @@ impl ReposPage {
     }
 
     pub fn set_catalog(&mut self, catalog: Catalog) {
-        self.remote
-            .retain(catalog.inbox.iter().chain(&catalog.ignored_remote));
-        self.ignored.retain(&catalog.ignored);
+        let remote_ids: HashSet<_> = catalog
+            .inbox
+            .iter()
+            .chain(&catalog.ignored_remote)
+            .map(|r| r.id)
+            .collect();
+        self.repositories.selection.retain_where(|id| match id {
+            RowId::Remote(id) => remote_ids.contains(id),
+            RowId::Clone(_) => true,
+        });
+        self.ignored_repos = catalog.ignored.iter().map(|r| r.id).collect();
+        self.ignored
+            .selection
+            .retain_where(|id| matches!(id, RowId::Remote(id) if self.ignored_repos.contains(id)));
         let forks: Vec<i64> = catalog.forks.iter().map(|f| f.fork_id).collect();
         self.forks.selection.retain(&forks);
-        self.ignored_repos = catalog.ignored.iter().map(|r| r.id).collect();
         let mut languages: Vec<String> = catalog
             .summaries
             .values()
@@ -463,7 +548,11 @@ impl ReposPage {
         self.scanning = None;
         if let Ok(scan) = &result {
             let ids: Vec<i64> = scan.clones.iter().map(|c| c.id).collect();
-            self.clones_selection.retain(&ids);
+            let present: HashSet<_> = ids.iter().copied().collect();
+            self.repositories.selection.retain_where(|id| match id {
+                RowId::Clone(id) => present.contains(id),
+                RowId::Remote(_) => true,
+            });
             self.problems_selection.retain(&ids);
         }
         self.result = Some(result);
@@ -492,27 +581,16 @@ impl ReposPage {
         // Taken out so the views can borrow them while changing the page's own state.
         let result = self.result.take();
         let catalog = self.catalog.take();
-        let tag_query = match self.tag_filter.trim() {
-            "" => None,
-            text => Some(query::parse(text)),
-        };
-        // A query that's still being typed (or is wrong) doesn't filter; the toolbar says why.
-        let valid_query = tag_query.as_ref().and_then(|q| q.as_ref().ok());
         // Before any text field can take Ctrl+A or Escape for itself.
-        if self.selection().is_some() {
+        if self.selected_count().is_some() {
             self.panel.read_keys(ui);
         }
-        let selected_before = self.selection().map(Selection::len);
+        let selected_before = self.selected_count();
 
         self.tabs(ui, result.as_ref(), catalog.as_ref(), &mut action);
         ui.separator();
         if self.view != View::Import {
-            self.filters(
-                ui,
-                result.as_ref(),
-                catalog.as_ref(),
-                (&cx, tag_query.as_ref()),
-            );
+            self.filters(ui, result.as_ref(), catalog.as_ref(), &cx);
         }
         self.messages(ui, &mut action);
         if self.view != View::Import {
@@ -520,20 +598,20 @@ impl ReposPage {
         }
 
         let summaries = catalog.as_ref().map(|c| &c.summaries);
+        // Incomplete or invalid tag queries don't hide rows.
+        let tag_query = query::parse(self.tag_filter.trim()).ok();
+        let valid_query = tag_query.as_ref();
         let tag_group = self.tag_group(valid_query.is_some());
         let panel_cx = PanelContext {
             launchers: cx.launchers,
             confirm_over: cx.confirm_over,
             rows: match self.view {
-                View::LocalClones | View::Problems => Rows::Clones,
+                View::All => Rows::Mixed,
+                View::Problems => Rows::Clones,
                 _ => Rows::Repos,
             },
             tag_group: tag_group.as_deref(),
             view: self.view.title(),
-        };
-        let clones = match &result {
-            Some(Ok(scan)) => &scan.clones[..],
-            _ => &[],
         };
         match self.view {
             View::Import => self.import.show(ui, cx.default_remote, &mut action),
@@ -549,16 +627,23 @@ impl ReposPage {
                     action = Some(ReposAction::Tags(tags_action));
                 }
             }
-            View::RemoteList | View::Ignored | View::Forks => {
+            View::Ignored | View::Forks => {
                 self.github_view(
                     ui,
-                    (catalog.as_ref(), clones),
-                    (cx.repo_tags, valid_query),
+                    (result.as_ref(), catalog.as_ref()),
+                    (&cx, valid_query),
                     &panel_cx,
                     &mut action,
                 );
             }
-            View::LocalClones | View::Problems => match &result {
+            View::All => self.repositories_view(
+                ui,
+                (result.as_ref(), catalog.as_ref()),
+                (&cx, valid_query),
+                &panel_cx,
+                &mut action,
+            ),
+            View::Problems => match &result {
                 None if self.scanning.is_some() => {
                     ui.weak("Scanning the clone root…");
                 }
@@ -572,25 +657,16 @@ impl ReposPage {
                         no_clone_root(ui, &mut action);
                     }
                 }
-                Some(Ok(scan)) => match self.view {
-                    View::Problems => {
-                        self.problems_view(ui, (scan, summaries), &panel_cx, &mut action);
-                    }
-                    _ => self.clones_view(
-                        ui,
-                        (scan, summaries),
-                        (cx.tags, cx.rules, valid_query),
-                        &panel_cx,
-                        &mut action,
-                    ),
-                },
+                Some(Ok(scan)) => {
+                    self.problems_view(ui, (scan, summaries), &panel_cx, &mut action);
+                }
             },
         }
 
         self.result = result;
         self.catalog = catalog;
         // The Selection button above the list was drawn with the count from before.
-        if self.selection().map(Selection::len) != selected_before {
+        if self.selected_count() != selected_before {
             ui.ctx().request_repaint();
         }
         self.panel.end_frame(ui);
@@ -647,24 +723,27 @@ impl ReposPage {
         }
     }
 
-    /// The current view's selection, if its rows can be selected.
-    fn selection(&self) -> Option<&Selection> {
-        match self.view {
-            View::RemoteList => Some(&self.remote.selection),
-            View::Ignored => Some(&self.ignored.selection),
-            View::Forks => Some(&self.forks.selection),
-            View::LocalClones => Some(&self.clones_selection),
-            View::Problems => Some(&self.problems_selection),
-            View::Tags | View::Import => None,
-        }
+    /// The current view's selection count, if its rows can be selected.
+    fn selected_count(&self) -> Option<usize> {
+        Some(match self.view {
+            View::All => self.repositories.selection.len(),
+            View::Ignored => self.ignored.selection.len(),
+            View::Forks => self.forks.selection.len(),
+            View::Problems => self.problems_selection.len(),
+            View::Tags | View::Import => return None,
+        })
     }
 
     /// The tag query, when it's the only filter narrowing the view (the toggles aside).
     fn tag_group(&self, query_valid: bool) -> Option<String> {
         let tag = self.tag_filter.trim();
         let only_tags = match self.view {
-            View::RemoteList | View::Ignored => self.source == SourceFilter::Any,
-            View::LocalClones => self.show == Show::All && self.branch.trim().is_empty(),
+            View::All => {
+                (!self.show_remote || self.source == SourceFilter::Any)
+                    && (!self.show_local
+                        || (self.show == Show::All && self.branch.trim().is_empty()))
+            }
+            View::Ignored => self.source == SourceFilter::Any,
             View::Forks | View::Problems | View::Tags | View::Import => false,
         };
         (only_tags && query_valid && !tag.is_empty() && !self.filter.has_text())
@@ -674,8 +753,8 @@ impl ReposPage {
     fn github_view(
         &mut self,
         ui: &mut egui::Ui,
-        (catalog, clones): (Option<&Catalog>, &[CloneInfo]),
-        (tags, tag_query): (&TagIndex, Option<&Query>),
+        (result, catalog): (Option<&Result<ScanResult, String>>, Option<&Catalog>),
+        (cx, tag_query): (&ReposContext<'_>, Option<&Query>),
         panel_cx: &PanelContext<'_>,
         action: &mut Option<ReposAction>,
     ) {
@@ -701,46 +780,29 @@ impl ReposPage {
             });
             return;
         }
-        let matcher = self.filter.matcher(self.view != View::Ignored);
-        let list = ListContext {
-            matcher: &matcher,
-            source: self.source,
-            tag_query,
-            show_ignored: !self.filter.hide_ignored,
-            tags,
-            cloning: &self.cloning,
-            clones,
-            owners: &catalog.manual_owners,
-        };
-        let panel = (&mut self.panel, panel_cx);
-        match self.view {
-            View::RemoteList => remote_list::repo_list(
+        if self.view == View::Ignored {
+            self.repositories_view(
                 ui,
-                ListKind::Remote,
-                (&catalog.inbox, &catalog.ignored_remote),
-                &mut self.remote,
-                &list,
-                panel,
+                (result, Some(catalog)),
+                (cx, tag_query),
+                panel_cx,
                 action,
-            ),
-            View::Ignored => remote_list::repo_list(
+            );
+        } else {
+            let forks = ForksContext {
+                matcher: &self.filter.matcher(true),
+                show: self.fork_show,
+                ignored: &self.ignored_repos,
+                clones: scan_result(result).map_or(&[][..], |s| &s.clones),
+            };
+            remote_list::forks_view(
                 ui,
-                ListKind::Ignored,
-                (&catalog.ignored, &[]),
-                &mut self.ignored,
-                &list,
-                panel,
+                catalog,
+                &forks,
+                &mut self.forks,
+                (&mut self.panel, panel_cx),
                 action,
-            ),
-            _ => {
-                let forks = ForksContext {
-                    matcher: &matcher,
-                    show: self.fork_show,
-                    ignored: &self.ignored_repos,
-                    clones,
-                };
-                remote_list::forks_view(ui, catalog, &forks, &mut self.forks, panel, action);
-            }
+            );
         }
     }
 
@@ -754,16 +816,13 @@ impl ReposPage {
     ) {
         ui.horizontal(|ui| {
             let count = |n: usize| thousands(n as u64);
-            let remote = match catalog {
-                Some(catalog) => format!("Remote List ({})", count(catalog.inbox.len())),
-                None => "Remote List".to_owned(),
-            };
-            ui.selectable_value(&mut self.view, View::RemoteList, remote);
-            let clones = match result {
-                Some(Ok(scan)) => format!("Local Clones ({})", count(scan.clones.len())),
-                _ => "Local Clones".to_owned(),
-            };
-            ui.selectable_value(&mut self.view, View::LocalClones, clones);
+            let repos = repository_count(catalog, scan_result(result));
+            ui.selectable_value(
+                &mut self.view,
+                View::All,
+                format!("All Repositories ({})", count(repos)),
+            )
+            .on_hover_text("Total distinct repositories from local clones and the remote list");
             if let Some(catalog) = catalog {
                 ui.selectable_value(
                     &mut self.view,
@@ -820,52 +879,40 @@ impl ReposPage {
         });
     }
 
-    /// Two rows under the tabs: the filters every view shares, then the ones only this view
-    /// has. Tags has only its own: the shared ones are about repos, not rules.
+    /// Shared filters above the controls for the current view.
     fn filters(
         &mut self,
         ui: &mut egui::Ui,
         result: Option<&Result<ScanResult, String>>,
         catalog: Option<&Catalog>,
-        (cx, tag_query): (&ReposContext<'_>, Option<&Result<Query, String>>),
+        cx: &ReposContext<'_>,
     ) {
-        let scan = match result {
-            Some(Ok(scan)) => Some(scan),
-            _ => None,
-        };
-        let ignored_clones = || {
-            scan.map_or(0, |scan| {
-                scan.clones.iter().filter(|c| self.is_ignored(c)).count()
-            })
-        };
+        let scan = scan_result(result);
         let ignored_hover = match self.view {
-            View::RemoteList => Some(format!(
-                "Leave out ignored repos ({}); they're in the Ignored list",
-                thousands(catalog.map_or(0, |c| c.ignored_remote.len()) as u64)
-            )),
-            View::LocalClones | View::Problems => Some(format!(
-                "Leave out clones of repos you ignored ({})",
-                thousands(ignored_clones() as u64)
-            )),
-            View::Forks => Some("Leave out forks you ignored".to_owned()),
+            View::All => Some("Leave out ignored repositories and their clones"),
+            View::Problems => Some("Leave out clones of ignored repositories"),
+            View::Forks => Some("Leave out forks you ignored"),
             View::Ignored | View::Tags | View::Import => None,
         };
         if self.view != View::Tags {
-            // Wraps onto more lines in a narrow window.
             ui.horizontal_wrapped(|ui| {
-                self.filter
-                    .controls(ui, &self.languages, ignored_hover.as_deref());
+                self.filter.controls(ui, &self.languages, ignored_hover);
+                if matches!(self.view, View::All | View::Ignored) {
+                    ui.separator();
+                    keep_together(ui, 225.0);
+                    self.tag_filter_field(ui, cx, (scan, catalog));
+                }
+                self.clear_filters_button(ui);
             });
         }
 
-        let selected = self.selection().map(Selection::len);
+        let selected = self.selected_count();
         egui::Frame::new()
             .fill(ui.visuals().faint_bg_color)
             .corner_radius(4.0)
             .inner_margin(egui::Margin::symmetric(6, 3))
             .show(ui, |ui| {
                 ui.set_min_width(ui.available_width());
-                // The panel's button on the right, over the panel; the filters wrap to its left.
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if let Some(count) = selected {
@@ -874,50 +921,46 @@ impl ReposPage {
                         }
                         let wrapped =
                             egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(true);
-                        ui.with_layout(wrapped, |ui| {
-                            self.view_filters(ui, (cx, tag_query), (scan, catalog))
-                        });
+                        ui.with_layout(wrapped, |ui| self.view_filters(ui, scan));
                     });
                 });
             });
     }
 
-    /// The filters only the current view has, then Clear filters.
-    fn view_filters(
-        &mut self,
-        ui: &mut egui::Ui,
-        (cx, tag_query): (&ReposContext<'_>, Option<&Result<Query, String>>),
-        (scan, catalog): (Option<&ScanResult>, Option<&Catalog>),
-    ) {
-        ui.label(egui::RichText::new(self.view.title()).strong())
-            .on_hover_text("Filters only this view has");
-        ui.separator();
+    fn view_filters(&mut self, ui: &mut egui::Ui, scan: Option<&ScanResult>) {
+        if self.view != View::All {
+            ui.strong(self.view.title());
+            ui.separator();
+        }
         match self.view {
-            View::RemoteList | View::Ignored => {
-                combo(
-                    ui,
-                    ("Source", "repos_source"),
-                    &mut self.source,
-                    SourceFilter::ALL.map(|s| (s, s.label())),
-                );
+            View::All => {
+                keep_together(ui, 245.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(
+                        &mut self.show_remote,
+                        egui::RichText::new("Remote").strong(),
+                    )
+                    .on_hover_text("Show remote repositories");
+                    ui.add_enabled_ui(self.show_remote, |ui| self.source_field(ui));
+                });
                 ui.separator();
-                keep_together(ui, 280.0);
-                self.tag_filter_field(ui, cx, (scan, catalog), tag_query);
-            }
-            View::LocalClones => {
-                combo(
-                    ui,
-                    ("Show", "repos_show"),
-                    &mut self.show,
-                    Show::ALL.map(|s| (s, s.label())),
-                );
-                ui.separator();
+                keep_together(ui, 245.0);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut self.show_local, egui::RichText::new("Local").strong())
+                        .on_hover_text("Show local clones");
+                    ui.add_enabled_ui(self.show_local, |ui| {
+                        combo(
+                            ui,
+                            ("Show", "repos_show"),
+                            &mut self.show,
+                            Show::ALL.map(|s| (s, s.label())),
+                        );
+                    });
+                });
                 keep_together(ui, 220.0);
-                self.branch_field(ui, scan);
-                ui.separator();
-                keep_together(ui, 280.0);
-                self.tag_filter_field(ui, cx, (scan, catalog), tag_query);
+                ui.add_enabled_ui(self.show_local, |ui| self.branch_field(ui, scan));
             }
+            View::Ignored => self.source_field(ui),
             View::Forks => {
                 combo(
                     ui,
@@ -937,20 +980,27 @@ impl ReposPage {
             View::Tags => {
                 keep_together(ui, 280.0);
                 self.tags.search_field(ui);
+                self.clear_filters_button(ui);
             }
             View::Import => {}
         }
+    }
 
+    fn source_field(&mut self, ui: &mut egui::Ui) {
+        combo(
+            ui,
+            ("Source", "repos_source"),
+            &mut self.source,
+            SourceFilter::ALL.map(|s| (s, s.label())),
+        );
+    }
+
+    fn clear_filters_button(&mut self, ui: &mut egui::Ui) {
         if self.any_filter() {
             ui.separator();
             if ui
                 .button("Clear filters")
-                .on_hover_text(if self.view == View::Tags {
-                    "Empty the search and show every rule"
-                } else {
-                    "Empty the search, language, branch and tag fields and show \
-                     everything; the toggles stay as they are"
-                })
+                .on_hover_text("Reset the search and filters")
                 .clicked()
             {
                 self.clear_filters();
@@ -967,13 +1017,14 @@ impl ReposPage {
         }
         self.filter.has_text()
             || match self.view {
-                View::RemoteList | View::Ignored => {
-                    self.source != SourceFilter::Any || !self.tag_filter.trim().is_empty()
-                }
-                View::LocalClones => {
-                    self.show != Show::All
+                View::All => {
+                    self.source != SourceFilter::Any
+                        || self.show != Show::All
                         || !self.branch.trim().is_empty()
                         || !self.tag_filter.trim().is_empty()
+                }
+                View::Ignored => {
+                    self.source != SourceFilter::Any || !self.tag_filter.trim().is_empty()
                 }
                 View::Forks => self.fork_show != ForkShow::All,
                 View::Problems => self.problem_show != ProblemShow::All,
@@ -1067,28 +1118,19 @@ impl ReposPage {
         scan: Option<&ScanResult>,
         catalog: Option<&Catalog>,
     ) -> (BTreeMap<String, TagCount>, usize) {
-        let ids = |rows: &[crate::db::RepoRow]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
-        let (index, ids): (&TagIndex, Vec<i64>) = match (self.view, catalog) {
-            (View::RemoteList, Some(catalog)) => {
-                let mut rows = ids(&catalog.inbox);
-                if !self.filter.hide_ignored {
-                    rows.extend(ids(&catalog.ignored_remote));
-                }
-                (cx.repo_tags, rows)
-            }
-            (View::Ignored, Some(catalog)) => (cx.repo_tags, ids(&catalog.ignored)),
-            _ => (
-                cx.tags,
-                scan.map_or(&[][..], |s| &s.clones)
-                    .iter()
-                    .filter(|c| !(self.filter.hide_ignored && self.is_ignored(c)))
-                    .map(|c| c.id)
-                    .collect(),
-            ),
-        };
+        let clones = scan.map_or(&[][..], |s| &s.clones);
         let mut counts = BTreeMap::new();
-        index.count_into(ids.iter().copied(), &mut counts);
-        let untagged = ids.iter().filter(|id| index.is_untagged(**id)).count();
+        let mut untagged = cx.repo_tags.count_into(
+            self.remote_repos(catalog, clones).map(|repo| repo.id),
+            &mut counts,
+        );
+        if self.view == View::All && self.show_local {
+            let ids = clones
+                .iter()
+                .filter(|c| !(self.filter.hide_ignored && self.is_ignored(c)))
+                .map(|c| c.id);
+            untagged += cx.tags.count_into(ids, &mut counts);
+        }
         (counts, untagged)
     }
 
@@ -1098,13 +1140,12 @@ impl ReposPage {
         ui: &mut egui::Ui,
         cx: &ReposContext<'_>,
         (scan, catalog): (Option<&ScanResult>, Option<&Catalog>),
-        parsed: Option<&Result<Query, String>>,
     ) {
         let label = ui.label("Tags");
         ui.add(
             egui::TextEdit::singleline(&mut self.tag_filter)
-                .hint_text("work AND NOT old, or untagged")
-                .desired_width(200.0),
+                .hint_text("work AND NOT old")
+                .desired_width(155.0),
         )
         .labelled_by(label.id)
         .on_hover_text(
@@ -1170,7 +1211,8 @@ impl ReposPage {
         })
         .response
         .on_hover_text("Pick a tag");
-        match parsed {
+        let parsed = (!self.tag_filter.trim().is_empty()).then(|| query::parse(&self.tag_filter));
+        match parsed.as_ref() {
             Some(Err(error)) => {
                 ui.colored_label(ui.visuals().warn_fg_color, error);
             }
@@ -1198,80 +1240,91 @@ impl ReposPage {
             .is_some_and(|id| self.ignored_repos.contains(&id))
     }
 
-    /// The clones Local Clones lists, sorted.
-    fn clone_rows<'s>(
-        &self,
-        (scan, summaries): (&'s ScanResult, Option<&HashMap<i64, RepoSummary>>),
-        tags: &TagIndex,
-        tag_query: Option<&Query>,
-    ) -> Vec<&'s CloneInfo> {
-        let matcher = self.filter.matcher(true);
-        let mut rows: Vec<&CloneInfo> = scan
-            .clones
-            .iter()
-            .filter(|c| {
-                matcher.matches(&clone_item(c, summaries, &self.ignored_repos))
-                    && self.show.matches(c)
-                    && branch_matches(
-                        &self.branch,
-                        c.status.as_ref().ok().and_then(|s| s.branch.as_deref()),
-                    )
-                    && tag_query.is_none_or(|q| q.matches(&tags.tags_of(c.id)))
-            })
-            .collect();
-        sort_rows(&mut rows, self.sort, self.descending);
-        rows
-    }
-
-    fn clones_view(
+    fn repositories_view(
         &mut self,
         ui: &mut egui::Ui,
-        (scan, summaries): (&ScanResult, Option<&HashMap<i64, RepoSummary>>),
-        (tags, rules, tag_query): (&TagIndex, &[Rule], Option<&Query>),
+        (result, catalog): (Option<&Result<ScanResult, String>>, Option<&Catalog>),
+        (cx, tag_query): (&ReposContext<'_>, Option<&Query>),
         panel_cx: &PanelContext<'_>,
         action: &mut Option<ReposAction>,
     ) {
-        let mut rows = self.clone_rows((scan, summaries), tags, tag_query);
-        if std::mem::take(&mut self.reveal)
-            && let Some(id) = self.clones_selection.single()
-            && !rows.iter().any(|c| c.id == id)
+        let scan = scan_result(result);
+        let clones = scan.map_or(&[][..], |s| &s.clones);
+        let ignored = self.view == View::Ignored;
+        let show_local = self.show_local && !ignored;
+        let matcher = self.filter.matcher(!ignored);
+        let mut tag_query = tag_query;
+        if show_local
+            && std::mem::take(&mut self.reveal)
+            && let Some(RowId::Clone(id)) = self.repositories.selection.single()
+            && let Some(clone) = clones.iter().find(|c| c.id == id)
+            && !self.matches_clone(clone, cx.tags, tag_query)
         {
-            // Problems' shared filters already let it through; this view's own ones didn't.
+            // Problems already applied the shared search, language and hide filters.
             self.show = Show::All;
             self.branch.clear();
             self.tag_filter.clear();
-            rows = self.clone_rows((scan, summaries), tags, None);
+            tag_query = None;
         }
-        let order: Vec<i64> = rows.iter().map(|c| c.id).collect();
-        self.panel.update(&mut self.clones_selection, &order);
-        let targets = Targets::clones(self.clones_selection.in_order(&order));
-        // With one clone selected, the panel shows its tags and details too.
-        let single = self
-            .clones_selection
-            .single()
-            .and_then(|id| scan.clones.iter().find(|c| c.id == id));
-        let extras = match single {
-            Some(clone) => Extras {
-                tags: Some(Box::new(move |ui, action| {
-                    clone_tags(ui, clone.id, tags, rules, action);
-                })),
-                details: Some(Box::new(move |ui, action| details(ui, clone, action))),
-                ..Extras::default()
-            },
-            None => Extras::default(),
-        };
-        self.panel.show(
-            ui,
-            (&mut self.clones_selection, &order),
-            &targets,
-            panel_cx,
-            extras,
-            action,
+
+        let mut rows = Vec::new();
+        if show_local {
+            let summaries = catalog.map(|c| &c.summaries);
+            rows.extend(
+                clones
+                    .iter()
+                    .filter(|c| {
+                        matcher.matches(&clone_item(c, summaries, &self.ignored_repos))
+                            && self.matches_clone(c, cx.tags, tag_query)
+                    })
+                    .map(RepositoryRow::Clone),
+            );
+        }
+
+        rows.extend(
+            self.remote_repos(catalog, clones)
+                .filter(|repo| {
+                    matcher.matches(&remote_list::repo_item(repo))
+                        && self.source.matches(&repo.sources)
+                        && tag_query.is_none_or(|q| q.matches(&cx.repo_tags.tags_of(repo.id)))
+                })
+                .map(RepositoryRow::Remote),
         );
 
+        let columns = self.repository_columns();
+        let list = if ignored {
+            &mut self.ignored
+        } else {
+            &mut self.repositories
+        };
+        if !columns.contains(&list.sort) {
+            list.sort = SortKey::Name;
+            list.descending = false;
+        }
+        sort_rows(
+            &mut rows,
+            list.sort,
+            list.descending,
+            (cx.tags, cx.repo_tags),
+        );
+        let order: Vec<_> = rows.iter().map(|r| r.id()).collect();
+        self.panel.update(&mut list.selection, &order);
+        self.repository_panel(ui, (&rows, &order), (cx, clones), panel_cx, action);
+
+        if !ignored {
+            self.repository_status(ui, result, catalog, cx.has_clone_root, action);
+        }
+
         if rows.is_empty() {
-            ui.add_space(8.0);
-            ui.weak(if scan.clones.is_empty() {
+            ui.weak(if ignored {
+                if catalog.is_some_and(|c| c.ignored.is_empty()) {
+                    "Nothing ignored."
+                } else {
+                    "Nothing matches the filter."
+                }
+            } else if !self.show_remote && !show_local {
+                "Enable remote repositories or local clones to show them here."
+            } else if !self.show_remote && scan.is_some() && clones.is_empty() {
                 "No clones in the clone root yet."
             } else {
                 "Nothing matches the filter."
@@ -1279,96 +1332,276 @@ impl ReposPage {
             return;
         }
 
-        // Selectable labels would swallow clicks meant for selecting the row.
+        // Labels must leave clicks to their table row.
         ui.style_mut().interaction.selectable_labels = false;
-        // When the panel leaves too little room, scroll sideways instead of overlapping it.
         egui::ScrollArea::horizontal()
+            .id_salt(("repositories_scroll", ignored))
             .auto_shrink(false)
-            .show(ui, |ui| self.clones_table(ui, (&rows, &order), tags));
-    }
-
-    fn clones_table(
-        &mut self,
-        ui: &mut egui::Ui,
-        (rows, order): (&[&CloneInfo], &[i64]),
-        tags: &TagIndex,
-    ) {
-        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
-        TableBuilder::new(ui)
-            .striped(true)
-            .sense(egui::Sense::click())
-            .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-            .column(
-                Column::initial(220.0)
-                    .at_least(110.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(
-                Column::initial(150.0)
-                    .at_least(70.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(
-                Column::initial(120.0)
-                    .at_least(60.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(Column::initial(70.0).at_least(60.0))
-            .column(Column::initial(70.0).at_least(50.0))
-            .column(Column::initial(50.0).at_least(45.0))
-            .column(
-                Column::initial(140.0)
-                    .at_least(60.0)
-                    .clip(true)
-                    .resizable(true),
-            )
-            .column(Column::remainder().at_least(110.0).clip(true))
-            .header(24.0, |mut header| {
-                header.col(|ui| self.sort_button(ui, "Repository", SortKey::Name));
-                header.col(|ui| self.sort_button(ui, "Folder", SortKey::Folder));
-                header.col(|ui| self.sort_button(ui, "Branch", SortKey::Branch));
-                header.col(|ui| self.sort_button(ui, "Changes", SortKey::Changes));
-                header.col(|ui| self.sort_button(ui, "Sync", SortKey::Sync));
-                header.col(|ui| {
-                    ui.strong("Stash");
-                });
-                header.col(|ui| {
-                    ui.strong("Tags");
-                });
-                header.col(|ui| {
-                    ui.strong("Problems");
-                });
-            })
-            .body(|body| {
-                body.rows(row_height, rows.len(), |mut row| {
-                    let clone = rows[row.index()];
-                    row.set_selected(self.clones_selection.contains(clone.id));
-                    let ignored = !self.filter.hide_ignored && self.is_ignored(clone);
-                    row.col(|ui| name_cell(ui, clone, ignored));
-                    row.col(|ui| {
-                        ui.weak(&clone.rel_path);
-                    });
-                    row.col(|ui| branch_cell(ui, clone));
-                    row.col(|ui| changes_cell(ui, clone));
-                    row.col(|ui| sync_cell(ui, clone));
-                    row.col(|ui| stash_cell(ui, clone));
-                    row.col(|ui| {
-                        if let Some(tagging) = tags.by_clone.get(&clone.id) {
-                            tag_summary(ui, tagging);
-                        }
-                    });
-                    row.col(|ui| problems_cell(ui, clone));
-                    self.clones_selection
-                        .handle(&row.response(), order, row.index());
-                });
+            .show(ui, |ui| {
+                self.repositories_table(ui, (&rows, &order), &columns, cx)
             });
     }
 
-    fn sort_button(&mut self, ui: &mut egui::Ui, label: &str, key: SortKey) {
-        sort_header(ui, label, key, &mut self.sort, &mut self.descending, false);
+    fn repository_status(
+        &self,
+        ui: &mut egui::Ui,
+        result: Option<&Result<ScanResult, String>>,
+        catalog: Option<&Catalog>,
+        has_clone_root: bool,
+        action: &mut Option<ReposAction>,
+    ) {
+        if self.show_remote {
+            if let Some(catalog) = catalog {
+                remote_list::manual_owners(ui, &catalog.manual_owners, action);
+                if catalog.last_sync.is_none() && catalog.relevant == 0 {
+                    ui.weak("Sync with GitHub to list remote repositories.");
+                }
+            } else {
+                ui.weak("Loading remote repositories…");
+            }
+        }
+        if self.show_local {
+            match result {
+                Some(Err(error)) => {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                None if self.scanning.is_some() => {
+                    ui.weak("Scanning the clone root…");
+                }
+                None if has_clone_root => {
+                    ui.weak("Local clones haven't been scanned yet.");
+                }
+                _ => {}
+            }
+            if !has_clone_root {
+                ui.horizontal(|ui| {
+                    ui.weak("Set a clone root to list local clones.");
+                    if ui.button("Open Settings").clicked() {
+                        *action = Some(ReposAction::OpenSettings);
+                    }
+                });
+            }
+        }
+    }
+
+    fn remote_repos<'a>(
+        &self,
+        catalog: Option<&'a Catalog>,
+        clones: &[CloneInfo],
+    ) -> impl Iterator<Item = &'a RepoRow> + use<'a> {
+        let mut rows: &[RepoRow] = &[];
+        let mut extra: &[RepoRow] = &[];
+        let mut cloned = HashSet::new();
+        if let Some(catalog) = catalog {
+            match self.view {
+                View::Ignored => rows = &catalog.ignored,
+                View::All if self.show_remote => {
+                    rows = &catalog.inbox;
+                    if !self.filter.hide_ignored {
+                        extra = &catalog.ignored_remote;
+                    }
+                    // A scan and catalog refresh can arrive in separate messages.
+                    cloned.extend(clones.iter().filter_map(|c| c.repo_id));
+                }
+                _ => {}
+            }
+        }
+        rows.iter()
+            .chain(extra)
+            .filter(move |r| !cloned.contains(&r.id))
+    }
+
+    fn matches_clone(&self, clone: &CloneInfo, tags: &TagIndex, tag_query: Option<&Query>) -> bool {
+        self.show.matches(clone)
+            && branch_matches(
+                &self.branch,
+                clone.status.as_ref().ok().and_then(|s| s.branch.as_deref()),
+            )
+            && tag_query.is_none_or(|q| q.matches(&tags.tags_of(clone.id)))
+    }
+
+    fn repository_panel(
+        &mut self,
+        ui: &mut egui::Ui,
+        (rows, order): (&[RepositoryRow<'_>], &[RowId]),
+        (cx, clones): (&ReposContext<'_>, &[CloneInfo]),
+        panel_cx: &PanelContext<'_>,
+        action: &mut Option<ReposAction>,
+    ) {
+        let ignored = self.view == View::Ignored;
+        let selection = if ignored {
+            &mut self.ignored.selection
+        } else {
+            &mut self.repositories.selection
+        };
+        let mut clone_ids = Vec::new();
+        let mut repos = Vec::new();
+        let mut single = None;
+        for row in rows
+            .iter()
+            .copied()
+            .filter(|r| selection.contains(r.id()))
+            .take(selection.len())
+        {
+            single = Some(row);
+            match row {
+                RepositoryRow::Clone(clone) => clone_ids.push(clone.id),
+                RepositoryRow::Remote(repo) => repos.push(repo),
+            }
+        }
+        let repo_ids = repos.iter().map(|r| r.id).collect();
+        let mut remote_action = None;
+        let mut extras = Extras::default();
+        let targets = if ignored {
+            Targets::repos(repo_ids, clones)
+        } else {
+            Targets::mixed(clone_ids, repo_ids)
+        };
+        if ignored || !repos.is_empty() {
+            extras.buttons = Some(Box::new(|ui, _| {
+                remote_action = remote_actions(ui, &repos, (!ignored).then_some(&self.cloning));
+            }));
+        }
+        if !ignored
+            && selection.len() == 1
+            && let Some(single) = single
+        {
+            match single {
+                RepositoryRow::Clone(clone) => {
+                    extras.tags = Some(Box::new(|ui, action| {
+                        clone_tags(ui, clone.id, cx.tags, cx.rules, action);
+                    }));
+                    extras.details = Some(Box::new(|ui, action| details(ui, clone, action)));
+                }
+                RepositoryRow::Remote(repo) => {
+                    extras.tags = Some(Box::new(|ui, _| {
+                        if let Some(tagging) = cx.repo_tags.by_clone.get(&repo.id) {
+                            tag_summary(ui, tagging);
+                        }
+                    }));
+                    extras.details = Some(Box::new(|ui, _| remote_details(ui, repo)));
+                }
+            }
+        }
+        self.panel
+            .show(ui, (selection, order), &targets, panel_cx, extras, action);
+        if let Some(remote_action) = remote_action {
+            if let ReposAction::Clone(ids) | ReposAction::SetIgnored { repo_ids: ids, .. } =
+                &remote_action
+            {
+                let acted_on: HashSet<_> = ids.iter().copied().map(RowId::Remote).collect();
+                selection.retain_where(|id| !acted_on.contains(id));
+            }
+            *action = Some(remote_action);
+        }
+    }
+
+    fn repository_columns(&self) -> Vec<SortKey> {
+        use SortKey::*;
+        if self.view == View::Ignored || !self.show_local {
+            return vec![
+                Name,
+                Remote(RepoColumn::Sources),
+                Remote(RepoColumn::Language),
+                Remote(RepoColumn::Stars),
+                Remote(RepoColumn::Pushed),
+                Tags,
+                Remote(RepoColumn::Description),
+            ];
+        }
+        let mut columns = vec![Name, Folder, Branch, Changes, Sync];
+        if self.show_remote {
+            columns.extend([
+                Tags,
+                Remote(RepoColumn::Sources),
+                Remote(RepoColumn::Language),
+                Remote(RepoColumn::Stars),
+                Remote(RepoColumn::Pushed),
+                Remote(RepoColumn::Description),
+                Stash,
+                Problems,
+            ]);
+        } else {
+            columns.extend([Stash, Tags, Problems]);
+        }
+        columns
+    }
+
+    fn repositories_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        (rows, order): (&[RepositoryRow<'_>], &[RowId]),
+        columns: &[SortKey],
+        cx: &ReposContext<'_>,
+    ) {
+        let ignored_view = self.view == View::Ignored;
+        let list = if ignored_view {
+            &mut self.ignored
+        } else {
+            &mut self.repositories
+        };
+        let mark_ignored = !ignored_view && !self.filter.hide_ignored;
+        let show_remote_badge = !ignored_view && self.show_local;
+        let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
+        let mut table = TableBuilder::new(ui)
+            .id_salt((
+                "repositories",
+                ignored_view,
+                !ignored_view && self.show_local,
+                !ignored_view && self.show_remote,
+            ))
+            .striped(true)
+            .sense(egui::Sense::click())
+            .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+        for key in columns {
+            table = table.column(key.column());
+        }
+        table
+            .header(24.0, |mut header| {
+                for &key in columns {
+                    header.col(|ui| {
+                        if matches!(key, SortKey::Stash | SortKey::Problems) {
+                            ui.strong(key.title());
+                        } else {
+                            let starts_descending =
+                                matches!(key, SortKey::Remote(k) if k.starts_descending());
+                            sort_header(
+                                ui,
+                                key.title(),
+                                key,
+                                &mut list.sort,
+                                &mut list.descending,
+                                starts_descending,
+                            );
+                        }
+                    });
+                }
+            })
+            .body(|body| {
+                body.rows(row_height, rows.len(), |mut row| {
+                    let repo = rows[row.index()];
+                    row.set_selected(list.selection.contains(repo.id()));
+                    for &key in columns {
+                        row.col(|ui| match (repo, key) {
+                            (RepositoryRow::Clone(clone), SortKey::Name) => {
+                                let ignored = clone
+                                    .repo_id
+                                    .is_some_and(|id| self.ignored_repos.contains(&id));
+                                name_cell(ui, clone, mark_ignored && ignored);
+                            }
+                            (RepositoryRow::Remote(repo), SortKey::Name) => {
+                                let cloning = !ignored_view && self.cloning.contains(&repo.id);
+                                remote_list::name_cell(ui, repo, cloning, mark_ignored);
+                                if show_remote_badge {
+                                    ui.weak("remote");
+                                }
+                            }
+                            _ => repository_cell(ui, repo, key, (cx.tags, cx.repo_tags)),
+                        });
+                    }
+                    list.selection.handle(&row.response(), order, row.index());
+                });
+            });
     }
 
     fn problems_view(
@@ -1493,15 +1726,18 @@ impl ReposPage {
                                 problem_detail(ui, clone, problem, &self.upstream_name, action);
                                 reveal = ui
                                     .small_button("Details")
-                                    .on_hover_text("Show it in Local Clones, with its details")
+                                    .on_hover_text("Show the clone in All Repositories")
                                     .clicked();
                             });
                             self.problems_selection.handle(&row, &order, index);
                             index += 1;
                             if reveal {
-                                self.clones_selection.select_only(clone.id);
+                                self.repositories
+                                    .selection
+                                    .select_only(RowId::Clone(clone.id));
+                                self.show_local = true;
                                 self.reveal = true;
-                                self.view = View::LocalClones;
+                                self.view = View::All;
                                 self.panel.open = true;
                             }
                         }
@@ -1618,7 +1854,117 @@ fn no_clone_root(ui: &mut egui::Ui, action: &mut Option<ReposAction>) {
     });
 }
 
-fn sort_rows(rows: &mut [&CloneInfo], key: SortKey, descending: bool) {
+fn scan_result(result: Option<&Result<ScanResult, String>>) -> Option<&ScanResult> {
+    result.and_then(|r| r.as_ref().ok())
+}
+
+fn repository_count(catalog: Option<&Catalog>, scan: Option<&ScanResult>) -> usize {
+    let clones = scan.map_or(&[][..], |s| &s.clones);
+    let known: HashSet<_> = clones
+        .iter()
+        .filter_map(|c| c.repo_id)
+        .chain(
+            catalog
+                .into_iter()
+                .flat_map(|c| c.inbox.iter().map(|r| r.id)),
+        )
+        .collect();
+    known.len() + clones.iter().filter(|c| c.repo_id.is_none()).count()
+}
+
+fn repository_cell(
+    ui: &mut egui::Ui,
+    row: RepositoryRow<'_>,
+    key: SortKey,
+    (clone_tags, repo_tags): (&TagIndex, &TagIndex),
+) {
+    match (row, key) {
+        (RepositoryRow::Clone(clone), SortKey::Folder) => {
+            ui.weak(&clone.rel_path);
+        }
+        (RepositoryRow::Clone(clone), SortKey::Branch) => branch_cell(ui, clone),
+        (RepositoryRow::Clone(clone), SortKey::Changes) => changes_cell(ui, clone),
+        (RepositoryRow::Clone(clone), SortKey::Sync) => sync_cell(ui, clone),
+        (RepositoryRow::Clone(clone), SortKey::Stash) => stash_cell(ui, clone),
+        (RepositoryRow::Clone(clone), SortKey::Problems) => problems_cell(ui, clone),
+        (RepositoryRow::Remote(repo), SortKey::Remote(key)) => key.cell(ui, repo),
+        (row, SortKey::Tags) => {
+            let tagging = match row {
+                RepositoryRow::Clone(clone) => clone_tags.by_clone.get(&clone.id),
+                RepositoryRow::Remote(repo) => repo_tags.by_clone.get(&repo.id),
+            };
+            if let Some(tagging) = tagging {
+                tag_summary(ui, tagging);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn sort_rows(
+    rows: &mut [RepositoryRow<'_>],
+    key: SortKey,
+    descending: bool,
+    (clone_tags, repo_tags): (&TagIndex, &TagIndex),
+) {
+    // Compute the name and tag keys once per row.
+    let mut keyed: Vec<_> = rows
+        .iter()
+        .copied()
+        .map(|row| {
+            let name = row.name().to_lowercase();
+            let tags = (key == SortKey::Tags)
+                .then(|| {
+                    let tags = match row {
+                        RepositoryRow::Clone(clone) => clone_tags.tags_of(clone.id),
+                        RepositoryRow::Remote(repo) => repo_tags.tags_of(repo.id),
+                    };
+                    tags.into_iter().collect::<Vec<_>>().join(" ")
+                })
+                .filter(|tags| !tags.is_empty());
+            (row, name, tags)
+        })
+        .collect();
+    keyed.sort_by(|(a, a_name, a_tags), (b, b_name, b_tags)| {
+        let by_name = || a_name.cmp(b_name);
+        let order = match key {
+            SortKey::Name => {
+                let name = by_name();
+                if descending { name.reverse() } else { name }
+            }
+            SortKey::Tags => present_first(a_tags.as_ref(), b_tags.as_ref(), descending, Ord::cmp),
+            SortKey::Remote(key) => match (a, b) {
+                (RepositoryRow::Remote(a), RepositoryRow::Remote(b)) => {
+                    key.compare(a, b, descending)
+                }
+                (RepositoryRow::Remote(_), RepositoryRow::Clone(_)) => Ordering::Less,
+                (RepositoryRow::Clone(_), RepositoryRow::Remote(_)) => Ordering::Greater,
+                _ => Ordering::Equal,
+            },
+            _ => match (a, b) {
+                (RepositoryRow::Clone(a), RepositoryRow::Clone(b)) => {
+                    let order = compare_clones(a, b, key).then_with(|| a.rel_path.cmp(&b.rel_path));
+                    if descending { order.reverse() } else { order }
+                }
+                (RepositoryRow::Clone(_), RepositoryRow::Remote(_)) => Ordering::Less,
+                (RepositoryRow::Remote(_), RepositoryRow::Clone(_)) => Ordering::Greater,
+                _ => Ordering::Equal,
+            },
+        };
+        order.then_with(by_name).then_with(|| match (a, b) {
+            (RepositoryRow::Clone(a), RepositoryRow::Clone(b)) => a.rel_path.cmp(&b.rel_path),
+            _ => Ordering::Equal,
+        })
+    });
+    for (row, (sorted, _, _)) in rows.iter_mut().zip(keyed) {
+        *row = sorted;
+    }
+}
+
+fn compare_clones(a: &CloneInfo, b: &CloneInfo, key: SortKey) -> Ordering {
+    fn branch(c: &CloneInfo) -> Option<&str> {
+        c.status.as_ref().ok().and_then(|s| s.branch.as_deref())
+    }
     let changes = |c: &CloneInfo| c.status.as_ref().map_or(0, Status::total_changes);
     let sync = |c: &CloneInfo| {
         c.status.as_ref().map_or(0, |s| match s.ahead_behind {
@@ -1627,27 +1973,70 @@ fn sort_rows(rows: &mut [&CloneInfo], key: SortKey, descending: bool) {
             None => 0,
         })
     };
-    let branch = |c: &CloneInfo| {
-        c.status
-            .as_ref()
-            .ok()
-            .and_then(|s| s.branch.clone())
-            .unwrap_or_default()
-    };
-    rows.sort_by(|a, b| {
-        let order = match key {
-            SortKey::Name => a
-                .display_name()
-                .to_lowercase()
-                .cmp(&b.display_name().to_lowercase()),
-            SortKey::Folder => a.rel_path.cmp(&b.rel_path),
-            SortKey::Branch => branch(a).cmp(&branch(b)),
-            SortKey::Changes => changes(a).cmp(&changes(b)),
-            SortKey::Sync => sync(a).cmp(&sync(b)),
-        };
-        let order = order.then_with(|| a.rel_path.cmp(&b.rel_path));
-        if descending { order.reverse() } else { order }
-    });
+    match key {
+        SortKey::Folder => a.rel_path.cmp(&b.rel_path),
+        SortKey::Branch => branch(a).cmp(&branch(b)),
+        SortKey::Changes => changes(a).cmp(&changes(b)),
+        SortKey::Sync => sync(a).cmp(&sync(b)),
+        _ => Ordering::Equal,
+    }
+}
+
+fn remote_actions(
+    ui: &mut egui::Ui,
+    repos: &[&RepoRow],
+    cloning: Option<&HashSet<i64>>,
+) -> Option<ReposAction> {
+    if let Some(cloning) = cloning {
+        let clonable = repos
+            .iter()
+            .filter(|r| !cloning.contains(&r.id))
+            .map(|r| r.id);
+        if ui
+            .add_enabled(
+                clonable.clone().next().is_some(),
+                egui::Button::new("Clone"),
+            )
+            .on_hover_text("Clone the selected remote repositories into the clone root")
+            .clicked()
+        {
+            return Some(ReposAction::Clone(clonable.collect()));
+        }
+    }
+
+    for (label, ignored) in [("Ignore", true), ("Un-ignore", false)] {
+        let ids = repos.iter().filter(|r| r.ignored != ignored).map(|r| r.id);
+        let any = ids.clone().next().is_some();
+        if (any || (cloning.is_none() && !ignored))
+            && ui.add_enabled(any, egui::Button::new(label)).clicked()
+        {
+            return Some(ReposAction::SetIgnored {
+                repo_ids: ids.collect(),
+                ignored,
+            });
+        }
+    }
+    None
+}
+
+fn remote_details(ui: &mut egui::Ui, repo: &RepoRow) {
+    let name = repo.full_name();
+    ui.heading(&name);
+    ui.hyperlink_to("View on GitHub", format!("https://github.com/{name}"));
+    if let Some(description) = &repo.description {
+        ui.label(description);
+    }
+    for key in [
+        RepoColumn::Sources,
+        RepoColumn::Language,
+        RepoColumn::Stars,
+        RepoColumn::Pushed,
+    ] {
+        ui.horizontal(|ui| {
+            ui.strong(key.title());
+            key.cell(ui, repo);
+        });
+    }
 }
 
 /// `ignored`: the clone's repo is ignored, and that's worth saying here.
@@ -2131,8 +2520,8 @@ mod tests {
 
     use super::*;
     use crate::db::MissingClone;
+    use crate::db::Source;
     use crate::db::github::ForkRow;
-    use crate::db::{RepoRow, Source};
     use crate::git::import::ImportItem;
     use crate::git::remote_url;
     use crate::git::scan::{Location, Remote, choose_main_remote, find_problems};
@@ -2371,6 +2760,7 @@ mod tests {
 
     fn harness<'a>(builder: egui_kittest::HarnessBuilder<State>) -> Harness<'a, State> {
         let mut page = ReposPage::new();
+        page.show_remote = false;
         page.scan_finished(Ok(synced_scan()));
         page.set_catalog(sample_catalog());
         let launchers = launchers();
@@ -2408,10 +2798,13 @@ mod tests {
         h.run();
         assert!(h.query_by_label("1 clone selected").is_some());
         assert!(h.query_by_label("Remotes").is_some());
-        assert_eq!(h.state().0.clones_selection.single(), Some(1));
+        assert_eq!(
+            h.state().0.repositories.selection.single(),
+            Some(RowId::Clone(1))
+        );
         h.get_by_label("Deselect").click();
         h.run();
-        assert_eq!(h.state().0.clones_selection.single(), None);
+        assert_eq!(h.state().0.repositories.selection.single(), None);
         assert!(h.query_by_label("Remotes").is_none());
         assert!(
             h.query_by_label("Nothing selected").is_some(),
@@ -2429,7 +2822,10 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Remotes").is_none());
         assert!(h.query_by_label("Run command…").is_none());
-        assert_eq!(h.state().0.clones_selection.single(), Some(1));
+        assert_eq!(
+            h.state().0.repositories.selection.single(),
+            Some(RowId::Clone(1))
+        );
 
         // Selecting rows while it's hidden doesn't bring it back.
         h.get_by_label("serde-rs/serde")
@@ -2448,7 +2844,7 @@ mod tests {
         assert_eq!(selected_clones(&h), [1, 5]);
 
         // Hidden in every view; each keeps its own selection.
-        h.get_by_label("Remote List (4)").click();
+        h.get_by_label("Ignored (2)").click();
         h.run();
         assert!(h.query_by_label("Selection (0)").is_some());
         assert!(h.query_by_label("Clone").is_none());
@@ -2496,18 +2892,22 @@ mod tests {
 
         // Works with the panel hidden too, and in every view.
         h.get_by_label("Hide").click();
-        h.get_by_label("Remote List (4)").click();
+        show_remote_only(&mut h);
         h.run();
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
-        assert_eq!(h.state().0.remote.selection.len(), 1, "react's search");
+        assert_eq!(
+            h.state().0.repositories.selection.len(),
+            1,
+            "react's search"
+        );
         assert!(h.query_by_label("Selection (1)").is_some());
     }
 
     #[test]
     fn the_panel_holds_the_actions_right_of_the_list() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         h.get_by_label("me/dotfiles").click();
         h.run();
@@ -2516,10 +2916,7 @@ mod tests {
             .rect();
         let list = h.get_by_label("Repository ⏶").rect();
         let toggle = h.get_by_label("Selection (1)").rect();
-        assert!(
-            toggle.left() > tags_field.right(),
-            "the toggle ends the filter row"
-        );
+        assert!(toggle.top() > tags_field.bottom());
         assert!(toggle.bottom() < list.top());
         // Nothing between the filters and the list: it all sits in the panel, right of it.
         for label in [
@@ -2549,7 +2946,16 @@ mod tests {
     const CLONE_ORDER: [i64; 5] = [1, 4, 5, 2, 3];
 
     fn selected_clones(h: &Harness<'_, State>) -> Vec<i64> {
-        h.state().0.clones_selection.in_order(&CLONE_ORDER)
+        CLONE_ORDER
+            .into_iter()
+            .filter(|id| {
+                h.state()
+                    .0
+                    .repositories
+                    .selection
+                    .contains(RowId::Clone(*id))
+            })
+            .collect()
     }
 
     #[test]
@@ -2660,7 +3066,7 @@ mod tests {
                     workspace_name: crate::launch::set_name(&[1, 5]),
                 },
                 ReposAction::RunOn {
-                    label: "Local Clones selection".into(),
+                    label: "All Repositories selection".into(),
                     clone_ids: vec![1, 5],
                 },
                 ReposAction::Open {
@@ -2715,7 +3121,7 @@ mod tests {
         assert!(h.query_by_label("ignored").is_some());
 
         // The toggle is shared, so the Remote List lists ignored repos now too.
-        h.get_by_label("Remote List (4)").click();
+        show_remote_only(&mut h);
         h.run();
         assert!(h.query_by_label("ignored").is_some());
         h.get_by_label("Hide ignored").click();
@@ -2729,7 +3135,7 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Hide ignored").is_none());
         assert!(h.query_by_label("myorg/old-thing").is_some());
-        h.get_by_label("Remote List (4)").click();
+        show_remote_only(&mut h);
         h.run();
         h.get_by_label("myorg/old-thing").click();
         h.run();
@@ -2790,7 +3196,7 @@ mod tests {
     #[test]
     fn remote_list_repos_arent_cloned_so_they_cant_be_opened() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         h.get_by_label("me/dotfiles").click();
         h.run();
@@ -2871,8 +3277,11 @@ mod tests {
         h.get_all_by_label("Details").nth(1).unwrap().click();
         h.run();
         h.run();
-        assert!(h.state().0.view == View::LocalClones);
-        assert_eq!(h.state().0.clones_selection.single(), Some(1));
+        assert!(h.state().0.view == View::All);
+        assert_eq!(
+            h.state().0.repositories.selection.single(),
+            Some(RowId::Clone(1))
+        );
         assert!(h.state().0.branch.is_empty());
         assert!(h.query_by_label("Remotes").is_some());
     }
@@ -2946,6 +3355,7 @@ mod tests {
         use crate::tags::{CloneFacts, RuleField};
 
         let mut page = ReposPage::new();
+        page.show_remote = false;
         page.scan_finished(Ok(synced_scan()));
         Harness::builder()
             .with_size([1280.0, 640.0])
@@ -3056,14 +3466,109 @@ mod tests {
         assert!(h.state().0.panel.tag_name.is_empty());
     }
 
+    fn show_remote_only(h: &mut Harness<'_, State>) {
+        let page = &mut h.state_mut().0;
+        page.view = View::All;
+        page.show_remote = true;
+        page.show_local = false;
+    }
+
     #[test]
-    fn remote_list_comes_before_local_clones() {
+    fn repository_types_can_be_toggled_independently() {
         let mut h = harness(Harness::builder());
+        h.state_mut().0.show_remote = true;
         h.run();
-        let remote = h.get_by_label("Remote List (4)").rect();
-        let local = h.get_by_label("Local Clones (5)").rect();
-        assert!(remote.right() <= local.left());
-        assert!(h.query_by_label_contains("Inbox").is_none());
+        assert!(h.query_by_label("All Repositories (9)").is_some());
+        assert!(h.query_by_label("Select all shown (9)").is_some());
+        h.get_by_label("facebook/react").click();
+        h.run();
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Local")
+            .click();
+        h.run();
+        assert!(h.query_by_label("facebook/react").is_none());
+        assert!(h.query_by_label("Selection (0)").is_some());
+        assert!(h.query_by_label("Select all shown (4)").is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Remote")
+            .click();
+        h.run();
+        assert!(h.query_by_label("Repository ⏶").is_none());
+        assert!(h.query_by_label("Select all shown (0)").is_some());
+        assert!(h.query_by_label("All Repositories (9)").is_some());
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Local")
+            .click();
+        h.run();
+        assert!(h.query_by_label("me/dotfiles").is_none());
+        assert!(h.query_by_label("Select all shown (5)").is_some());
+        assert!(h.query_by_label("Selection (0)").is_some());
+    }
+
+    #[test]
+    fn the_total_counts_a_repo_with_multiple_clones_once() {
+        let catalog = sample_catalog();
+        let mut scan = sample_scan();
+        let repo_id = catalog.inbox[0].id;
+        scan.clones[0].repo_id = Some(repo_id);
+        scan.clones[1].repo_id = Some(repo_id);
+        // The scan arrived before the refreshed catalog.
+        assert_eq!(repository_count(Some(&catalog), Some(&scan)), 7);
+        assert_eq!(
+            ReposPage::new()
+                .remote_repos(Some(&catalog), &scan.clones)
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn mixed_selection_routes_actions_to_the_correct_rows() {
+        let mut h = harness(Harness::builder());
+        h.state_mut().0.show_remote = true;
+        // Repo IDs and clone IDs are independent and can overlap.
+        h.state_mut().0.catalog.as_mut().unwrap().inbox[0].id = 1;
+        h.run();
+        h.get_by_label("me/dotfiles").click();
+        h.run();
+        assert!(h.query_by_label("View on GitHub").is_some());
+        h.get_by_label("facebook/react")
+            .click_modifiers(egui::Modifiers::COMMAND);
+        h.run();
+        assert!(
+            h.query_by_label("1 clone and 1 remote repo selected")
+                .is_some()
+        );
+        assert!(h.query_by_label("View on GitHub").is_none());
+        assert!(h.query_by_label("Remotes").is_none());
+        h.get_by_label("Run command…").click();
+        h.run();
+        h.get_by_label("Tag").focus();
+        h.run();
+        h.get_by_label("Tag").type_text("work");
+        h.run();
+        h.get_by_label("Add tag").click();
+        h.run();
+        h.get_by_label("Ignore").click();
+        h.run();
+        assert_eq!(
+            h.state().1,
+            [
+                ReposAction::RunOn {
+                    label: "All Repositories selection".into(),
+                    clone_ids: vec![1],
+                },
+                ReposAction::Tags(TagsAction::AddTag {
+                    clone_ids: vec![1],
+                    repo_ids: vec![1],
+                    tag: "work".into(),
+                }),
+                ReposAction::SetIgnored {
+                    repo_ids: vec![1],
+                    ignored: true
+                },
+            ]
+        );
+        assert!(h.query_by_label("1 clone selected").is_some());
+        assert!(h.query_by_label("Remotes").is_some());
+        assert!(h.query_by_label("Clone").is_none());
     }
 
     /// Repository names in the Remote List, top to bottom.
@@ -3078,9 +3583,45 @@ mod tests {
     }
 
     #[test]
+    fn repository_sort_uses_names_for_ties_and_puts_missing_values_last() {
+        let mut catalog = sample_catalog();
+        catalog.inbox[0].owner = "Me".into();
+        catalog.inbox[0].stars = None;
+        let rows: Vec<_> = catalog.inbox.iter().map(RepositoryRow::Remote).collect();
+        let tags = TagIndex::default();
+        let order = |key, descending| {
+            let mut rows = rows.clone();
+            sort_rows(&mut rows, key, descending, (&tags, &tags));
+            rows.iter().map(|row| row.name()).collect::<Vec<_>>()
+        };
+        assert_eq!(order(SortKey::Name, false)[0], "Me/dotfiles");
+        assert_eq!(order(SortKey::Name, true)[3], "Me/dotfiles");
+        for descending in [false, true] {
+            let key = SortKey::Remote(RepoColumn::Stars);
+            assert_eq!(
+                order(key, descending)[2..],
+                ["Me/dotfiles", "myorg/website"]
+            );
+        }
+    }
+
+    #[test]
+    fn catalog_refresh_drops_vanished_ignored_selections() {
+        let mut page = ReposPage::new();
+        let mut catalog = sample_catalog();
+        page.set_catalog(catalog.clone());
+        page.ignored
+            .selection
+            .select_all(&[RowId::Remote(14), RowId::Remote(16)]);
+        catalog.ignored.retain(|repo| repo.id == 16);
+        page.set_catalog(catalog);
+        assert_eq!(page.ignored.selection.single(), Some(RowId::Remote(16)));
+    }
+
+    #[test]
     fn remote_list_sorts_by_clicked_column() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         assert_eq!(
             remote_list_order(&h),
@@ -3125,7 +3666,7 @@ mod tests {
     fn remote_list_selects_then_clones_or_ignores() {
         let mut h = harness(Harness::builder());
         h.run();
-        h.get_by_label("Remote List (4)").click();
+        show_remote_only(&mut h);
         h.run();
         h.get_by_label("me/dotfiles").click();
         h.run();
@@ -3162,7 +3703,7 @@ mod tests {
     #[test]
     fn remote_list_filters_and_hides_archived() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.state_mut().0.filter.language = "rust".into();
         h.run();
         assert!(h.query_by_label("myorg/api").is_some());
@@ -3180,7 +3721,7 @@ mod tests {
     #[test]
     fn remote_list_has_no_add_by_hand_but_owners_can_be_removed() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         assert!(h.query_by_label("Add by hand").is_none());
         h.get_by_label("×").click();
@@ -3204,6 +3745,7 @@ mod tests {
                 .collect::<BTreeSet<_>>()
         };
         let mut page = ReposPage::new();
+        page.show_remote = false;
         page.scan_finished(Ok(synced_scan()));
         page.set_catalog(sample_catalog());
         let facts: Vec<CloneFacts> = page
@@ -3255,7 +3797,10 @@ mod tests {
             .get_by_role_and_label(egui::accesskit::Role::TextInput, label)
             .rect();
         h.get_all_by_label("⏷")
-            .filter(|menu| menu.rect().left() >= field.right())
+            .filter(|menu| {
+                let rect = menu.rect();
+                rect.left() >= field.right() && field.y_range().contains(rect.center().y)
+            })
             .min_by(|a, b| a.rect().left().total_cmp(&b.rect().left()))
             .unwrap()
     }
@@ -3269,10 +3814,36 @@ mod tests {
     }
 
     #[test]
+    fn shared_tags_and_type_specific_filters_work_together() {
+        let mut h = tags_harness(Harness::builder());
+        {
+            let page = &mut h.state_mut().0;
+            page.show_remote = true;
+            page.tag_filter = "work".into();
+        }
+        h.run();
+        let names = ["facebook/react", "myorg/api", "me/dotfiles"];
+        assert_eq!(shown(&h, &names), ["facebook/react", "myorg/api"]);
+        h.state_mut().0.branch = "!main".into();
+        h.run();
+        assert_eq!(shown(&h, &names), ["myorg/api"]);
+        {
+            let page = &mut h.state_mut().0;
+            page.branch.clear();
+            page.source = SourceFilter::Owned;
+        }
+        h.run();
+        assert_eq!(shown(&h, &names), ["facebook/react"]);
+        h.get_by_label("Clear filters").click();
+        h.run();
+        assert_eq!(shown(&h, &names), names);
+    }
+
+    #[test]
     fn remote_list_filters_by_tag_query() {
         let all = ["me/dotfiles", "myorg/api", "myorg/website", "me/react"];
         let mut h = tags_harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.state_mut().0.tag_filter = "later".into();
         h.run();
         assert_eq!(shown(&h, &all), ["me/dotfiles", "myorg/api"]);
@@ -3310,7 +3881,7 @@ mod tests {
     #[test]
     fn tag_menu_fills_the_query() {
         let mut h = tags_harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         menu_after(&h, "Tags").click();
         h.run();
@@ -3328,7 +3899,7 @@ mod tests {
     #[test]
     fn tag_menu_counts_this_views_rows() {
         let mut h = tags_harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         // (The Stars column has a 1 of its own.)
         let ones = h.query_all_by_label("1").count();
@@ -3381,7 +3952,7 @@ mod tests {
                     workspace_name: "work".into(),
                 },
                 ReposAction::RunOn {
-                    label: "Local Clones selection".into(),
+                    label: "All Repositories selection".into(),
                     clone_ids: vec![1],
                 },
             ]
@@ -3391,7 +3962,7 @@ mod tests {
     #[test]
     fn remote_list_tags_the_selected_repos() {
         let mut h = tags_harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         h.get_by_label("me/dotfiles").click();
         h.run();
@@ -3672,7 +4243,7 @@ mod tests {
     #[test]
     fn language_menu_picks_languages() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         menu_after(&h, "Language").click();
         h.run();
@@ -3750,7 +4321,7 @@ mod tests {
     fn remote_list_filters_by_source() {
         let all = ["me/dotfiles", "myorg/api", "myorg/website", "me/react"];
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::RemoteList;
+        show_remote_only(&mut h);
         h.run();
         h.get_by_role_and_label(egui::accesskit::Role::ComboBox, "Source")
             .click();
@@ -3820,21 +4391,24 @@ mod tests {
 
     #[test]
     fn filters_sit_between_the_tabs_and_the_list() {
+        use egui::accesskit::Role;
+
         let mut h = harness(Harness::builder());
+        h.state_mut().0.show_remote = true;
+        h.state_mut().0.filter.text = "react".into();
         h.run();
-        let tabs = h.get_by_label("Local Clones (5)").rect();
-        let search = h
-            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Search")
-            .rect();
-        let branch = h
-            .get_by_role_and_label(egui::accesskit::Role::TextInput, "Branch")
-            .rect();
+        let tabs = h.get_by_label("All Repositories (9)").rect();
+        let search = h.get_by_role_and_label(Role::TextInput, "Search").rect();
+        let tags = h.get_by_role_and_label(Role::TextInput, "Tags").rect();
+        let clear = h.get_by_label("Clear filters").rect();
+        let remote = h.get_by_role_and_label(Role::CheckBox, "Remote").rect();
+        let local = h.get_by_role_and_label(Role::CheckBox, "Local").rect();
+        let branch = h.get_by_role_and_label(Role::TextInput, "Branch").rect();
         let header = h.get_by_label("Repository ⏶").rect();
         assert!(tabs.bottom() < search.top());
-        assert!(
-            search.bottom() < branch.top(),
-            "view filters get a row of their own"
-        );
+        assert!(search.right() < tags.left() && tags.right() < clear.left());
+        assert!(tags.bottom() < remote.top() && clear.bottom() < remote.top());
+        assert!(remote.right() < local.left() && local.right() < branch.left());
         assert!(branch.bottom() < header.top());
 
         // Import has none.
@@ -3850,12 +4424,16 @@ mod tests {
         let mut h = harness(Harness::builder());
         h.run();
         let problems = h.get_by_label("Problems (7)").rect();
-        let tags = h.get_by_role_and_label(Role::Button, "Tags").rect();
+        let tags_tab = h
+            .get_all_by_label("Tags")
+            .find(|node| node.rect().top() < problems.bottom())
+            .unwrap();
+        let tags = tags_tab.rect();
         let import = h.get_by_label("Import").rect();
         assert!(problems.right() < tags.left() && tags.right() < import.left());
 
+        tags_tab.click();
         h.state_mut().0.filter.text = "react".into();
-        h.get_by_role_and_label(Role::Button, "Tags").click();
         h.run();
         // The shared filters are about repos; the search here is the rules' own.
         assert!(h.query_by_label("Language").is_none());
@@ -3899,6 +4477,23 @@ mod tests {
         };
         std::fs::create_dir_all(&dir).unwrap();
         let mut h = tags_harness(Harness::builder().wgpu());
+        h.state_mut().0.show_remote = true;
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("all_repositories.png"))
+            .unwrap();
+        h.get_by_label("me/dotfiles").click();
+        h.run();
+        h.get_by_label("facebook/react")
+            .click_modifiers(egui::Modifiers::COMMAND);
+        h.run();
+        h.render()
+            .unwrap()
+            .save(dir.join("mixed_selection.png"))
+            .unwrap();
+        h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Remote")
+            .click();
         h.run();
         h.get_by_label("someone/react").click();
         h.run();
@@ -3937,11 +4532,12 @@ mod tests {
             .click_modifiers(egui::Modifiers::SHIFT);
         h.run();
         h.render().unwrap().save(dir.join("problems.png")).unwrap();
-        h.get_by_label("Remote List (4)").click();
+        show_remote_only(&mut h);
         h.run();
         h.get_by_label("myorg/api").click();
         h.run();
-        h.get_by_label("Stars").click();
+        h.get_by_role_and_label(egui::accesskit::Role::Button, "Stars")
+            .click();
         h.run();
         h.render()
             .unwrap()
@@ -3965,7 +4561,9 @@ mod tests {
         h.get_by_label("Forks (2)").click();
         h.run();
         h.render().unwrap().save(dir.join("forks.png")).unwrap();
-        h.get_by_role_and_label(egui::accesskit::Role::Button, "Tags")
+        h.get_all_by_label("Tags")
+            .min_by(|a, b| a.rect().top().total_cmp(&b.rect().top()))
+            .unwrap()
             .click();
         h.run();
         h.render().unwrap().save(dir.join("tags_view.png")).unwrap();

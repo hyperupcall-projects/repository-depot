@@ -430,21 +430,20 @@ impl TagIndex {
         index
     }
 
-    /// Per-tag counts over some of the indexed IDs, added to `counts`.
+    /// Adds per-tag counts and returns the number of IDs that have no tags.
     pub fn count_into(
         &self,
         ids: impl IntoIterator<Item = i64>,
         counts: &mut BTreeMap<String, TagCount>,
-    ) {
+    ) -> usize {
+        let mut untagged = 0;
         for id in ids {
-            if let Some(tagging) = self.by_clone.get(&id) {
-                count_tagging(counts, tagging);
+            match self.by_clone.get(&id) {
+                Some(tagging) if !tagging.is_empty() => count_tagging(counts, tagging),
+                _ => untagged += 1,
             }
         }
-    }
-
-    pub fn is_untagged(&self, id: i64) -> bool {
-        self.by_clone.get(&id).is_none_or(Tagging::is_empty)
+        untagged
     }
 
     pub fn tags_of(&self, clone_id: i64) -> BTreeSet<String> {
@@ -653,12 +652,9 @@ mod tests {
             index.tags_of(1),
             BTreeSet::from(["archived".into(), "lang:rust".into(), "later".into()])
         );
-        assert!(!index.is_untagged(1));
-        assert!(index.is_untagged(2));
-        assert!(index.is_untagged(99), "unknown IDs have no tags");
 
         let mut counts = BTreeMap::new();
-        index.count_into([1, 2], &mut counts);
+        assert_eq!(index.count_into([1, 2, 99], &mut counts), 2);
         assert_eq!(counts["later"].manual, 1);
         assert_eq!(counts.len(), 3);
     }

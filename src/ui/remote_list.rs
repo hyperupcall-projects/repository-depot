@@ -1,7 +1,7 @@
-//! The Remote List, Ignored and Forks views of the Repositories tab.
+//! GitHub repository columns and the Forks view.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use eframe::egui;
 use egui_extras::{Column, TableBuilder};
@@ -9,37 +9,93 @@ use egui_extras::{Column, TableBuilder};
 use crate::db::github::ForkRow;
 use crate::db::{Catalog, ForkDecision, RepoRow, Source};
 use crate::git::scan::CloneInfo;
-use crate::tags::TagIndex;
-use crate::tags::query::Query;
 use crate::ui::filter::{Item, Matcher};
 use crate::ui::repos::ReposAction;
 use crate::ui::selection::{Extras, PanelContext, Selection, SelectionPanel, Targets};
-use crate::ui::tags::tag_summary;
 use crate::ui::thousands;
 use crate::ui::{cmp_text, present_first, sort_header};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum ListKind {
-    Remote,
-    Ignored,
-}
-
 /// The columns a list can be sorted by.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum SortKey {
-    Name,
+pub(super) enum SortKey {
     Sources,
     Language,
     Stars,
     Pushed,
-    Tags,
     Description,
 }
 
 impl SortKey {
     /// Counts and dates read best biggest or newest first.
-    fn starts_descending(self) -> bool {
+    pub(super) fn starts_descending(self) -> bool {
         matches!(self, SortKey::Stars | SortKey::Pushed)
+    }
+    pub(super) fn title(self) -> &'static str {
+        match self {
+            Self::Sources => "Sources",
+            Self::Language => "Language",
+            Self::Stars => "Stars",
+            Self::Pushed => "Last push",
+            Self::Description => "Description",
+        }
+    }
+
+    pub(super) fn compare(self, a: &RepoRow, b: &RepoRow, descending: bool) -> Ordering {
+        match self {
+            Self::Sources => present_first(
+                Some(&a.sources).filter(|s| !s.is_empty()),
+                Some(&b.sources).filter(|s| !s.is_empty()),
+                descending,
+                Ord::cmp,
+            ),
+            Self::Language => {
+                present_first(text(&a.language), text(&b.language), descending, |x, y| {
+                    cmp_text(x, y)
+                })
+            }
+            Self::Stars => present_first(a.stars, b.stars, descending, Ord::cmp),
+            Self::Pushed => present_first(
+                a.pushed_at.as_deref(),
+                b.pushed_at.as_deref(),
+                descending,
+                Ord::cmp,
+            ),
+            Self::Description => present_first(
+                text(&a.description),
+                text(&b.description),
+                descending,
+                |x, y| cmp_text(x, y),
+            ),
+        }
+    }
+
+    pub(super) fn cell(self, ui: &mut egui::Ui, repo: &RepoRow) {
+        match self {
+            Self::Sources => {
+                let labels: Vec<&str> = repo.sources.iter().map(|s| s.label()).collect();
+                ui.weak(labels.join(" · "));
+            }
+            Self::Language => {
+                ui.label(repo.language.as_deref().unwrap_or(""));
+            }
+            Self::Stars => match repo.stars {
+                Some(stars) => {
+                    ui.label(thousands(u64::from(stars)));
+                }
+                None => {
+                    ui.weak("—")
+                        .on_hover_text("Sync with GitHub to fetch the star count");
+                }
+            },
+            Self::Pushed => {
+                let date = repo.pushed_at.as_deref().unwrap_or("");
+                ui.weak(date.get(..10).unwrap_or(date));
+            }
+            Self::Description => {
+                let description = repo.description.as_deref().unwrap_or("");
+                ui.weak(description).on_hover_text(description);
+            }
+        }
     }
 }
 
@@ -75,7 +131,7 @@ impl SourceFilter {
         }
     }
 
-    fn matches(self, sources: &[Source]) -> bool {
+    pub(super) fn matches(self, sources: &[Source]) -> bool {
         let has = |source| sources.contains(&source);
         match self {
             SourceFilter::Any => true,
@@ -89,7 +145,7 @@ impl SourceFilter {
 }
 
 /// What the filter sees of a repo in the Remote List or Ignored.
-fn repo_item(row: &RepoRow) -> Item<'_> {
+pub(super) fn repo_item(row: &RepoRow) -> Item<'_> {
     Item {
         owner: Some(&row.owner),
         name: &row.name,
@@ -101,331 +157,12 @@ fn repo_item(row: &RepoRow) -> Item<'_> {
     }
 }
 
-/// Selection and sort order for one list (Remote List or Ignored).
-pub struct ListState {
-    pub selection: Selection,
-    sort: SortKey,
-    descending: bool,
-}
-
-impl ListState {
-    pub fn new() -> Self {
-        Self {
-            selection: Selection::new(),
-            sort: SortKey::Name,
-            descending: false,
-        }
-    }
-
-    fn header(&mut self, ui: &mut egui::Ui, label: &str, key: SortKey) {
-        sort_header(
-            ui,
-            label,
-            key,
-            &mut self.sort,
-            &mut self.descending,
-            key.starts_descending(),
-        );
-    }
-
-    /// Drops selected IDs that are no longer in the list.
-    pub fn retain<'a>(&mut self, rows: impl IntoIterator<Item = &'a RepoRow>) {
-        let present: Vec<i64> = rows.into_iter().map(|r| r.id).collect();
-        self.selection.retain(&present);
-    }
-}
-
-fn by_name(a: &RepoRow, b: &RepoRow) -> Ordering {
-    cmp_text(&a.owner, &b.owner).then_with(|| cmp_text(&a.name, &b.name))
-}
-
-/// Text worth sorting on: not missing and not blank.
 fn text(value: &Option<String>) -> Option<&str> {
     value.as_deref().filter(|v| !v.trim().is_empty())
 }
 
-/// Sorts by `key`. Rows without that value (no language, no tags, stars not fetched yet, …)
-/// go last in both directions; ties go by name.
-fn sort_rows(rows: &mut [&RepoRow], key: SortKey, descending: bool, tags: &TagIndex) {
-    // Joined once up front rather than on every comparison.
-    let tag_text: HashMap<i64, String> = if key == SortKey::Tags {
-        rows.iter()
-            .map(|r| {
-                (
-                    r.id,
-                    tags.tags_of(r.id).into_iter().collect::<Vec<_>>().join(" "),
-                )
-            })
-            .collect()
-    } else {
-        HashMap::new()
-    };
-    let joined = |r: &RepoRow| {
-        tag_text
-            .get(&r.id)
-            .map(String::as_str)
-            .filter(|t| !t.is_empty())
-    };
-    rows.sort_by(|a, b| {
-        let order = match key {
-            SortKey::Name => present_first(Some(a), Some(b), descending, |x, y| by_name(x, y)),
-            SortKey::Sources => present_first(
-                Some(&a.sources).filter(|s| !s.is_empty()),
-                Some(&b.sources).filter(|s| !s.is_empty()),
-                descending,
-                Ord::cmp,
-            ),
-            SortKey::Language => {
-                present_first(text(&a.language), text(&b.language), descending, |x, y| {
-                    cmp_text(x, y)
-                })
-            }
-            SortKey::Stars => present_first(a.stars, b.stars, descending, Ord::cmp),
-            SortKey::Pushed => present_first(
-                a.pushed_at.as_deref(),
-                b.pushed_at.as_deref(),
-                descending,
-                Ord::cmp,
-            ),
-            SortKey::Tags => present_first(joined(a), joined(b), descending, Ord::cmp),
-            SortKey::Description => present_first(
-                text(&a.description),
-                text(&b.description),
-                descending,
-                |x, y| cmp_text(x, y),
-            ),
-        };
-        order.then_with(|| by_name(a, b))
-    });
-}
-
-/// What the Remote List and Ignored lists need besides their rows.
-pub struct ListContext<'a> {
-    /// The shared filters.
-    pub matcher: &'a Matcher,
-    pub source: SourceFilter,
-    /// The tag filter, when one is typed and valid.
-    pub tag_query: Option<&'a Query>,
-    /// The Remote List lists ignored repos too ("Hide ignored" is off).
-    pub show_ignored: bool,
-    /// Tags of repos that aren't cloned, by repo ID.
-    pub tags: &'a TagIndex,
-    /// Repo IDs with a clone run in progress.
-    pub cloning: &'a HashSet<i64>,
-    /// The scanned clones, to open or run on the clones of the selected repos.
-    pub clones: &'a [CloneInfo],
-    /// Owners added by hand, listed above the Remote List.
-    pub owners: &'a [String],
-}
-
-/// The Remote List or Ignored list: select rows, then Clone / Ignore / Un-ignore, open, run on
-/// or tag them from the panel. `ignored_rows` are the ignored repos the Remote List shows when
-/// "Hide ignored" is off.
-pub fn repo_list(
-    ui: &mut egui::Ui,
-    kind: ListKind,
-    (rows, ignored_rows): (&[RepoRow], &[RepoRow]),
-    state: &mut ListState,
-    cx: &ListContext<'_>,
-    (panel, panel_cx): (&mut SelectionPanel, &PanelContext<'_>),
-    action: &mut Option<ReposAction>,
-) {
-    let show_ignored = kind == ListKind::Remote && cx.show_ignored;
-    let mut shown: Vec<&RepoRow> = rows
-        .iter()
-        .chain(if show_ignored { ignored_rows } else { &[] })
-        .filter(|r| {
-            cx.matcher.matches(&repo_item(r))
-                && cx.source.matches(&r.sources)
-                && cx
-                    .tag_query
-                    .is_none_or(|q| q.matches(&cx.tags.tags_of(r.id)))
-        })
-        .collect();
-    sort_rows(&mut shown, state.sort, state.descending, cx.tags);
-    let order: Vec<i64> = shown.iter().map(|r| r.id).collect();
-    panel.update(&mut state.selection, &order);
-
-    let ids = state.selection.in_order(&order);
-    let targets = Targets::repos(ids.clone(), cx.clones);
-    let any_ignored = ignored_rows.iter().any(|r| state.selection.contains(r.id));
-    let extras = Extras {
-        buttons: Some(Box::new(|ui, action| {
-            *action = list_buttons(ui, kind, &ids, (show_ignored, any_ignored));
-        })),
-        ..Extras::default()
-    };
-    panel.show(
-        ui,
-        (&mut state.selection, &order),
-        &targets,
-        panel_cx,
-        extras,
-        action,
-    );
-    if kind == ListKind::Remote {
-        manual_owners(ui, cx.owners, action);
-    }
-
-    if shown.is_empty() {
-        ui.weak(match (kind, rows.is_empty()) {
-            (ListKind::Remote, true) => "Nothing waiting: every listed repo is cloned or ignored.",
-            (ListKind::Ignored, true) => "Nothing ignored.",
-            (_, false) => "Nothing matches the filter.",
-        });
-        return;
-    }
-
-    ui.style_mut().interaction.selectable_labels = false;
-    let row_height = ui.text_style_height(&egui::TextStyle::Body) + 8.0;
-    egui::ScrollArea::horizontal()
-        .id_salt(("list_scroll", kind == ListKind::Remote))
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            TableBuilder::new(ui)
-                .id_salt(("repo_list", kind == ListKind::Remote))
-                .striped(true)
-                .sense(egui::Sense::click())
-                .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
-                .column(
-                    Column::initial(280.0)
-                        .at_least(140.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(
-                    Column::initial(150.0)
-                        .at_least(80.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(
-                    Column::initial(100.0)
-                        .at_least(60.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(Column::initial(75.0).at_least(65.0))
-                .column(Column::initial(100.0).at_least(90.0))
-                .column(
-                    Column::initial(150.0)
-                        .at_least(60.0)
-                        .clip(true)
-                        .resizable(true),
-                )
-                .column(Column::remainder().at_least(120.0).clip(true))
-                .header(24.0, |mut header| {
-                    for (title, key) in [
-                        ("Repository", SortKey::Name),
-                        ("Sources", SortKey::Sources),
-                        ("Language", SortKey::Language),
-                        ("Stars", SortKey::Stars),
-                        ("Last push", SortKey::Pushed),
-                        ("Tags", SortKey::Tags),
-                        ("Description", SortKey::Description),
-                    ] {
-                        header.col(|ui| state.header(ui, title, key));
-                    }
-                })
-                .body(|body| {
-                    body.rows(row_height, shown.len(), |mut row| {
-                        let repo = shown[row.index()];
-                        row.set_selected(state.selection.contains(repo.id));
-                        row.col(|ui| {
-                            name_cell(ui, repo, cx.cloning.contains(&repo.id), show_ignored);
-                        });
-                        row.col(|ui| {
-                            let labels: Vec<&str> =
-                                repo.sources.iter().map(|s| s.label()).collect();
-                            ui.weak(labels.join(" · "));
-                        });
-                        row.col(|ui| {
-                            ui.label(repo.language.as_deref().unwrap_or(""));
-                        });
-                        row.col(|ui| match repo.stars {
-                            Some(stars) => {
-                                ui.label(thousands(u64::from(stars)));
-                            }
-                            None => {
-                                ui.weak("—")
-                                    .on_hover_text("Sync with GitHub to fetch the star count");
-                            }
-                        });
-                        row.col(|ui| {
-                            let date = repo
-                                .pushed_at
-                                .as_deref()
-                                .map_or("", |d| &d[..d.len().min(10)]);
-                            ui.weak(date);
-                        });
-                        row.col(|ui| {
-                            if let Some(tagging) = cx.tags.by_clone.get(&repo.id) {
-                                tag_summary(ui, tagging);
-                            }
-                        });
-                        row.col(|ui| {
-                            let description = repo.description.as_deref().unwrap_or("");
-                            ui.weak(description).on_hover_text(description);
-                        });
-                        state.selection.handle(&row.response(), &order, row.index());
-                    });
-                });
-        });
-}
-
-/// Clone, Ignore and Un-ignore for the selected repos (`ids`). `show_ignored`: the Remote List
-/// lists ignored repos too; `any_ignored`: some of the selected ones are.
-fn list_buttons(
-    ui: &mut egui::Ui,
-    kind: ListKind,
-    ids: &[i64],
-    (show_ignored, any_ignored): (bool, bool),
-) -> Option<ReposAction> {
-    let count = ids.len();
-    let set_ignored = |ignored| ReposAction::SetIgnored {
-        repo_ids: ids.to_vec(),
-        ignored,
-    };
-    let mut action = None;
-    match kind {
-        ListKind::Remote => {
-            if ui
-                .add_enabled(count > 0, egui::Button::new("Clone"))
-                .on_hover_text("Clone over SSH into the clone root's layout")
-                .clicked()
-            {
-                action = Some(ReposAction::Clone(ids.to_vec()));
-            }
-            if ui
-                .add_enabled(count > 0, egui::Button::new("Ignore"))
-                .on_hover_text("Move to the Ignored list; you can bring them back later")
-                .clicked()
-            {
-                action = Some(set_ignored(true));
-            }
-            if show_ignored
-                && ui
-                    .add_enabled(any_ignored, egui::Button::new("Un-ignore"))
-                    .on_disabled_hover_text("Select ignored repos first")
-                    .clicked()
-            {
-                action = Some(set_ignored(false));
-            }
-        }
-        ListKind::Ignored => {
-            if ui
-                .add_enabled(count > 0, egui::Button::new("Un-ignore"))
-                .clicked()
-            {
-                action = Some(set_ignored(false));
-            }
-        }
-    }
-    action
-}
-
 /// `mark_ignored`: say so when the repo is ignored (where that isn't a given).
-fn name_cell(ui: &mut egui::Ui, repo: &RepoRow, cloning: bool, mark_ignored: bool) {
+pub(super) fn name_cell(ui: &mut egui::Ui, repo: &RepoRow, cloning: bool, mark_ignored: bool) {
     ui.label(repo.full_name());
     if cloning {
         ui.spinner();
@@ -455,7 +192,11 @@ fn name_cell(ui: &mut egui::Ui, repo: &RepoRow, cloning: bool, mark_ignored: boo
 
 /// The owners added by hand, each with a button to stop listing their repos. Shows nothing
 /// when there are none.
-fn manual_owners(ui: &mut egui::Ui, owners: &[String], action: &mut Option<ReposAction>) {
+pub(super) fn manual_owners(
+    ui: &mut egui::Ui,
+    owners: &[String],
+    action: &mut Option<ReposAction>,
+) {
     if owners.is_empty() {
         return;
     }
@@ -830,25 +571,6 @@ pub fn forks_view(
 mod tests {
     use super::*;
 
-    fn row(id: i64, owner: &str, name: &str) -> RepoRow {
-        RepoRow {
-            id,
-            owner: owner.into(),
-            name: name.into(),
-            description: Some("A JavaScript library".into()),
-            language: Some("Rust".into()),
-            topics: vec!["cli".into()],
-            is_fork: false,
-            is_archived: false,
-            is_private: false,
-            pushed_at: Some("2026-10-01T00:00:00Z".into()),
-            stars: Some(10),
-            sources: vec![Source::Owned],
-            fork_of: None,
-            ignored: false,
-        }
-    }
-
     #[test]
     fn source_filter_groups_the_by_hand_sources() {
         let sources = [Source::Contributed, Source::ManualOwner];
@@ -893,32 +615,6 @@ mod tests {
             shown(&fork),
             [ForkShow::All, ForkShow::Separate, ForkShow::Cloned]
         );
-    }
-
-    #[test]
-    fn sorting_puts_missing_values_last_both_ways() {
-        let mut big = row(1, "me", "big");
-        big.stars = Some(5000);
-        big.language = None;
-        let mut unsynced = row(2, "Me", "Alpha");
-        unsynced.stars = None;
-        unsynced.language = Some("go".into());
-        let small = row(3, "me", "small");
-        let rows = [&big, &unsynced, &small];
-        let order = |key, descending| {
-            let mut sorted = rows.to_vec();
-            sort_rows(&mut sorted, key, descending, &TagIndex::default());
-            sorted.iter().map(|r| r.id).collect::<Vec<_>>()
-        };
-        assert_eq!(order(SortKey::Stars, true), [1, 3, 2]);
-        assert_eq!(order(SortKey::Stars, false), [3, 1, 2]);
-        assert_eq!(order(SortKey::Language, false), [2, 3, 1]);
-        assert_eq!(order(SortKey::Language, true), [3, 2, 1]);
-        // Case-insensitive, owner then name.
-        assert_eq!(order(SortKey::Name, false), [2, 1, 3]);
-        assert_eq!(order(SortKey::Name, true), [3, 1, 2]);
-        // Equal descriptions fall back to the name.
-        assert_eq!(order(SortKey::Description, true), [2, 1, 3]);
     }
 
     fn fork_row(id: i64, fork: &str, parent: &str, decision: ForkDecision) -> ForkRow {
@@ -982,13 +678,5 @@ mod tests {
             notes_text(&fork_notes(&fork)),
             "cloned with upstream remote · upstream cloned · upstream listed · default"
         );
-    }
-
-    #[test]
-    fn retain_drops_vanished_selections() {
-        let mut state = ListState::new();
-        state.selection.select_all(&[1, 2, 3]);
-        state.retain(&[row(2, "a", "b")]);
-        assert_eq!(state.selection.in_order(&[1, 2, 3]), [2]);
     }
 }

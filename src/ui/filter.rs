@@ -93,12 +93,12 @@ impl Filter {
         known_languages: &[String],
         ignored_hover: Option<&str>,
     ) {
-        keep_together(ui, 280.0);
+        keep_together(ui, 230.0);
         let label = ui.label("Search");
         ui.add(
             egui::TextEdit::singleline(&mut self.text)
                 .hint_text(self.fields.hint())
-                .desired_width(220.0),
+                .desired_width(178.0),
         )
         .labelled_by(label.id)
         .on_hover_text("Words separated by spaces must all match, in any of the chosen fields.");
@@ -117,7 +117,7 @@ impl Filter {
         }
 
         ui.separator();
-        keep_together(ui, 220.0);
+        keep_together(ui, 205.0);
         self.language_field(ui, known_languages);
 
         ui.separator();
@@ -134,7 +134,7 @@ impl Filter {
         ui.add(
             egui::TextEdit::singleline(&mut self.language)
                 .hint_text("Rust, Go")
-                .desired_width(110.0),
+                .desired_width(98.0),
         )
         .labelled_by(label.id)
         .on_hover_text("GitHub's main language for the repo. Separate several with commas.");
