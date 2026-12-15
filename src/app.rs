@@ -8,6 +8,7 @@ use crate::backend::{
 };
 use crate::config::{Config, Paths, ThemeChoice};
 use crate::db::TagStore;
+use crate::launch::LaunchMode;
 use crate::log::Entry;
 use crate::system_theme::SystemTheme;
 use crate::tags::{self, CloneFacts, TagIndex};
@@ -242,10 +243,9 @@ impl App {
             ReposAction::Tags(action) => self.handle_tags_action(action),
             ReposAction::Open {
                 launcher,
-                together,
+                mode,
                 clone_ids,
-                workspace_name,
-            } => self.launch(launcher, together, &clone_ids, workspace_name),
+            } => self.launch(launcher, mode, &clone_ids),
             ReposAction::RunOn { label, clone_ids } => {
                 self.runner.set_working_set(label, clone_ids);
                 self.tab = Tab::Runner;
@@ -302,7 +302,7 @@ impl App {
         self.backend.send(command);
     }
 
-    fn launch(&self, launcher: String, together: bool, clone_ids: &[i64], workspace_name: String) {
+    fn launch(&self, launcher: String, mode: LaunchMode, clone_ids: &[i64]) {
         let clones = self.repos.clones().unwrap_or_default();
         let targets = clone_ids
             .iter()
@@ -311,9 +311,8 @@ impl App {
             .collect();
         self.backend.send(Command::Launch(LaunchRequest {
             launcher,
-            together,
+            mode,
             targets,
-            workspace_name,
         }));
     }
 

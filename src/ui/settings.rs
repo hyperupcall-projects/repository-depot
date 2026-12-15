@@ -566,6 +566,7 @@ impl SettingsPage {
 
                             optional_args(ui, "Open each", &mut spec.each, "{path}");
                             optional_args(ui, "Open together", &mut spec.together, "{paths}");
+                            optional_args(ui, "Add to editor", &mut spec.add, "{paths}");
 
                             let label = ui.label("Workspace file");
                             egui::ComboBox::from_id_salt("workspace_kind")
@@ -603,6 +604,7 @@ impl SettingsPage {
                 requires: Vec::new(),
                 each: Some("{path}".to_owned()),
                 together: None,
+                add: None,
                 workspace: WorkspaceKind::None,
             });
         }
@@ -749,6 +751,7 @@ mod tests {
             requires: Vec::new(),
             each: Some("--open".into()),
             together: None,
+            add: None,
             workspace: WorkspaceKind::None,
         });
         let problems = page.build().unwrap_err();

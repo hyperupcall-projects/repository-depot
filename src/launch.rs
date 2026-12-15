@@ -44,6 +44,16 @@ impl WorkspaceKind {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LaunchMode {
+    Each,
+    Together {
+        /// The name of the workspace file for this group, when the editor uses one.
+        workspace_name: String,
+    },
+    AddToWorkspace,
+}
+
 /// An app that can open repos. Arguments use `{path}` (one folder), `{paths}` (every folder,
 /// as separate arguments) and `{workspace}` (a workspace file the app writes first).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,6 +73,9 @@ pub struct LauncherSpec {
     /// Arguments to open several repos in one window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub together: Option<String>,
+    /// Arguments to add folders to an open workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub add: Option<String>,
     #[serde(default)]
     pub workspace: WorkspaceKind,
 }
@@ -81,6 +94,7 @@ fn preset(
         requires: Vec::new(),
         each: each.map(str::to_owned),
         together: together.map(|(args, _)| args.to_owned()),
+        add: None,
         workspace: together.map_or(WorkspaceKind::None, |(_, kind)| kind),
     }
 }
@@ -89,41 +103,56 @@ fn preset(
 pub fn presets() -> Vec<LauncherSpec> {
     use WorkspaceKind::{Sublime, VsCode};
     let mut list = vec![
-        preset(
-            "VS Code",
-            &["code"],
-            Some("com.visualstudio.code"),
-            Some("-n {path}"),
-            Some(("-n {workspace}", VsCode)),
-        ),
-        preset(
-            "VSCodium",
-            &["codium"],
-            Some("com.vscodium.codium"),
-            Some("-n {path}"),
-            Some(("-n {workspace}", VsCode)),
-        ),
-        preset(
-            "Cursor",
-            &["cursor"],
-            None,
-            Some("-n {path}"),
-            Some(("-n {workspace}", VsCode)),
-        ),
-        preset(
-            "Zed",
-            &["zed", "zeditor", "zedit"],
-            Some("dev.zed.Zed"),
-            Some("-n {path}"),
-            Some(("-n {paths}", WorkspaceKind::None)),
-        ),
-        preset(
-            "Sublime Text",
-            &["subl"],
-            Some("com.sublimetext.three"),
-            Some("-n {path}"),
-            Some(("--project {workspace}", Sublime)),
-        ),
+        LauncherSpec {
+            add: Some("--add {paths}".to_owned()),
+            ..preset(
+                "VS Code",
+                &["code"],
+                Some("com.visualstudio.code"),
+                Some("-n {path}"),
+                Some(("-n {workspace}", VsCode)),
+            )
+        },
+        LauncherSpec {
+            add: Some("--add {paths}".to_owned()),
+            ..preset(
+                "VSCodium",
+                &["codium"],
+                Some("com.vscodium.codium"),
+                Some("-n {path}"),
+                Some(("-n {workspace}", VsCode)),
+            )
+        },
+        LauncherSpec {
+            add: Some("--add {paths}".to_owned()),
+            ..preset(
+                "Cursor",
+                &["cursor"],
+                None,
+                Some("-n {path}"),
+                Some(("-n {workspace}", VsCode)),
+            )
+        },
+        LauncherSpec {
+            add: Some("--add {paths}".to_owned()),
+            ..preset(
+                "Zed",
+                &["zed", "zeditor", "zedit"],
+                Some("dev.zed.Zed"),
+                Some("-n {path}"),
+                Some(("-n {paths}", WorkspaceKind::None)),
+            )
+        },
+        LauncherSpec {
+            add: Some("--add {paths}".to_owned()),
+            ..preset(
+                "Sublime Text",
+                &["subl"],
+                Some("com.sublimetext.three"),
+                Some("-n {path}"),
+                Some(("--project {workspace}", Sublime)),
+            )
+        },
         preset(
             "IntelliJ IDEA",
             &["idea", "intellij-idea-ultimate", "intellij-idea-community"],
@@ -257,6 +286,15 @@ impl Launcher {
         self.command(args, paths, workspace)
     }
 
+    pub fn add_command(&self, paths: &[PathBuf]) -> Result<Vec<String>> {
+        let args = self
+            .spec
+            .add
+            .as_deref()
+            .context("this app can't add folders to an open workspace")?;
+        self.command(args, paths, None)
+    }
+
     fn command(
         &self,
         args: &str,
@@ -380,8 +418,8 @@ pub fn validate(spec: &LauncherSpec) -> Result<(), String> {
     if spec.programs.iter().all(|p| p.trim().is_empty()) {
         return Err("needs a program".into());
     }
-    if spec.each.is_none() && spec.together.is_none() {
-        return Err("needs arguments for opening each repo, or several together".into());
+    if spec.each.is_none() && spec.together.is_none() && spec.add.is_none() {
+        return Err("needs arguments for at least one way to open repos".into());
     }
     if let Some(each) = &spec.each {
         split_args(each).map_err(|e| e.to_string())?;
@@ -399,6 +437,17 @@ pub fn validate(spec: &LauncherSpec) -> Result<(), String> {
                 return Err("its \"together\" arguments need {workspace}".into());
             }
             _ => {}
+        }
+    }
+    if let Some(add) = &spec.add {
+        let args = split_args(add).map_err(|e| e.to_string())?;
+        if !args.iter().any(|arg| arg == "{paths}") {
+            return Err(
+                "its \"Add to editor\" arguments need {paths} as a separate argument".into(),
+            );
+        }
+        if args.iter().any(|arg| arg.contains("{workspace}")) {
+            return Err("its \"Add to editor\" arguments can't use {workspace}".into());
         }
     }
     Ok(())
@@ -596,6 +645,19 @@ mod tests {
                 .unwrap(),
             ["konsole", "--workdir", "/code/r/react", "-e", "nvim", "."]
         );
+        let paths = [paths[0].clone(), PathBuf::from("/code/local repo")];
+        for (editor, program) in [
+            ("VS Code", "code"),
+            ("VSCodium", "codium"),
+            ("Cursor", "cursor"),
+            ("Zed", "zed"),
+            ("Sublime Text", "subl"),
+        ] {
+            assert_eq!(
+                launcher(editor, program).add_command(&paths).unwrap(),
+                [program, "--add", "/code/r/react", "/code/local repo"]
+            );
+        }
     }
 
     #[test]
@@ -643,6 +705,18 @@ mod tests {
         assert!(validate(&spec).unwrap_err().contains("{paths}"));
         spec.workspace = WorkspaceKind::VsCode;
         assert!(validate(&spec).is_ok());
+        spec.together = None;
+        spec.add = Some("--add {paths}".into());
+        assert!(validate(&spec).is_ok());
+        spec.add = Some("--add={paths}".into());
+        assert!(validate(&spec).unwrap_err().contains("separate argument"));
+        spec.add = Some("--add {paths} {workspace}".into());
+        assert!(
+            validate(&spec)
+                .unwrap_err()
+                .contains("can't use {workspace}")
+        );
+        spec.add = Some("--add {paths}".into());
         spec.name = " ".into();
         assert!(validate(&spec).is_err());
     }

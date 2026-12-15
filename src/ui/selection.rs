@@ -13,7 +13,7 @@ use eframe::egui;
 
 use crate::backend::LauncherInfo;
 use crate::git::scan::CloneInfo;
-use crate::launch;
+use crate::launch::{self, LaunchMode};
 use crate::tags;
 use crate::ui::repos::ReposAction;
 use crate::ui::tags::TagsAction;
@@ -522,7 +522,7 @@ impl SelectionPanel {
         hide
     }
 
-    /// Open each, Open together and Run command, for the selected clones.
+    /// Open or run a command in the selected clones.
     fn open_and_run(
         &mut self,
         ui: &mut egui::Ui,
@@ -561,9 +561,8 @@ impl SelectionPanel {
                         } else {
                             *action = Some(ReposAction::Open {
                                 launcher: launcher.name.clone(),
-                                together: false,
+                                mode: LaunchMode::Each,
                                 clone_ids: clones.clone(),
-                                workspace_name: String::new(),
                             });
                         }
                         ui.close();
@@ -590,9 +589,8 @@ impl SelectionPanel {
                         };
                         *action = Some(ReposAction::Open {
                             launcher: launcher.name.clone(),
-                            together: true,
+                            mode: LaunchMode::Together { workspace_name },
                             clone_ids: clones.clone(),
-                            workspace_name,
                         });
                         ui.close();
                     }
@@ -602,6 +600,27 @@ impl SelectionPanel {
             .on_hover_text("Every clone in one window, for apps that support workspaces")
             .on_disabled_hover_text(why_not.unwrap_or_default());
         });
+
+        let mut add = cx.launchers.iter().filter(|l| l.add).peekable();
+        if add.peek().is_some() {
+            ui.add_enabled_ui(blocked.is_none(), |ui| {
+                ui.menu_button("Add to editor", |ui| {
+                    for launcher in add {
+                        if ui.button(&launcher.name).clicked() {
+                            *action = Some(ReposAction::Open {
+                                launcher: launcher.name.clone(),
+                                mode: LaunchMode::AddToWorkspace,
+                                clone_ids: clones.clone(),
+                            });
+                            ui.close();
+                        }
+                    }
+                })
+                .response
+                .on_hover_text("Add the selected folders to an open workspace")
+                .on_disabled_hover_text(blocked.as_deref().unwrap_or_default());
+            });
+        }
 
         if ui
             .add_enabled(blocked.is_none(), egui::Button::new("Run command…"))
@@ -655,9 +674,8 @@ impl SelectionPanel {
             if ui.button("Open them").clicked() {
                 *action = Some(ReposAction::Open {
                     launcher,
-                    together: false,
+                    mode: LaunchMode::Each,
                     clone_ids: ids,
-                    workspace_name: String::new(),
                 });
                 self.pending_open = None;
             }

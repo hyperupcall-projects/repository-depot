@@ -13,6 +13,7 @@ use crate::db::{Catalog, ForkDecision, RepoRow};
 use crate::git::import::ImportPreview;
 use crate::git::scan::{CloneInfo, MainRemote, Problem, ScanResult};
 use crate::git::status::Status;
+use crate::launch::LaunchMode;
 use crate::layout;
 use crate::tags::query::{self, Query};
 use crate::tags::{CloneFacts, Rule, TagCount, TagIndex};
@@ -66,13 +67,11 @@ pub enum ReposAction {
     Import(Vec<ImportMove>),
     /// Tag changes, for a clone from its details or for the selected rows.
     Tags(TagsAction),
-    /// Open clones in an app, each in its own window or all together.
+    /// Open the selected clones in an editor or another app.
     Open {
         launcher: String,
-        together: bool,
+        mode: LaunchMode,
         clone_ids: Vec<i64>,
-        /// Names the workspace file when opening together.
-        workspace_name: String,
     },
     /// Open the Runner with these clones as the targets.
     RunOn {
@@ -2755,14 +2754,22 @@ mod tests {
 
     type State = (ReposPage, Vec<ReposAction>);
 
-    /// VS Code opens each or together; Kate only opens each.
+    /// VS Code supports all launch modes; Kate only opens each.
     fn launchers() -> Vec<LauncherInfo> {
-        let launcher = |name: &str, together: bool| LauncherInfo {
-            name: name.into(),
-            each: true,
-            together,
-        };
-        vec![launcher("VS Code", true), launcher("Kate", false)]
+        vec![
+            LauncherInfo {
+                name: "VS Code".into(),
+                each: true,
+                together: true,
+                add: true,
+            },
+            LauncherInfo {
+                name: "Kate".into(),
+                each: true,
+                together: false,
+                add: false,
+            },
+        ]
     }
 
     fn harness<'a>(builder: egui_kittest::HarnessBuilder<State>) -> Harness<'a, State> {
@@ -3051,6 +3058,12 @@ mod tests {
         // Over the limit (2 in these tests) asks first.
         h.get_by_label("Select all shown (5)").click();
         h.run();
+        h.get_by_label("Add to editor").click();
+        h.run();
+        assert!(h.query_by_label("Kate").is_none());
+        h.get_by_label("VS Code").click();
+        h.run();
+        assert!(h.query_by_label("Open 5 windows in VS Code?").is_none());
         h.get_by_label("Open each").click();
         h.run();
         h.get_by_label("VS Code").click();
@@ -3063,15 +3076,15 @@ mod tests {
             vec![
                 ReposAction::Open {
                     launcher: "Kate".into(),
-                    together: false,
+                    mode: LaunchMode::Each,
                     clone_ids: vec![1, 5],
-                    workspace_name: String::new(),
                 },
                 ReposAction::Open {
                     launcher: "VS Code".into(),
-                    together: true,
+                    mode: LaunchMode::Together {
+                        workspace_name: crate::launch::set_name(&[1, 5]),
+                    },
                     clone_ids: vec![1, 5],
-                    workspace_name: crate::launch::set_name(&[1, 5]),
                 },
                 ReposAction::RunOn {
                     label: "All Repositories selection".into(),
@@ -3079,9 +3092,13 @@ mod tests {
                 },
                 ReposAction::Open {
                     launcher: "VS Code".into(),
-                    together: false,
+                    mode: LaunchMode::AddToWorkspace,
                     clone_ids: CLONE_ORDER.to_vec(),
-                    workspace_name: String::new(),
+                },
+                ReposAction::Open {
+                    launcher: "VS Code".into(),
+                    mode: LaunchMode::Each,
+                    clone_ids: CLONE_ORDER.to_vec(),
                 },
             ]
         );
@@ -3397,6 +3414,7 @@ mod tests {
                                 name: "VS Code".into(),
                                 each: true,
                                 together: true,
+                                add: true,
                             }],
                             confirm_over: 10,
                         };
@@ -3423,9 +3441,8 @@ mod tests {
             h.state().1,
             vec![ReposAction::Open {
                 launcher: "VS Code".into(),
-                together: false,
+                mode: LaunchMode::Each,
                 clone_ids: vec![1],
-                workspace_name: String::new(),
             }]
         );
     }
@@ -3956,9 +3973,10 @@ mod tests {
                 },
                 ReposAction::Open {
                     launcher: "VS Code".into(),
-                    together: true,
+                    mode: LaunchMode::Together {
+                        workspace_name: "work".into(),
+                    },
                     clone_ids: vec![1],
-                    workspace_name: "work".into(),
                 },
                 ReposAction::RunOn {
                     label: "All Repositories selection".into(),

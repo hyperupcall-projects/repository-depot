@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail};
 use tokio::task::spawn_blocking;
 
 use super::{Event, Shared, lock};
-use crate::launch::{self, WorkspaceKind};
+use crate::launch::{self, LaunchMode, WorkspaceKind};
 
 /// What the UI needs to know about an installed launcher.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,17 +17,15 @@ pub struct LauncherInfo {
     pub name: String,
     pub each: bool,
     pub together: bool,
+    pub add: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchRequest {
     pub launcher: String,
-    /// One window for all targets, rather than one each.
-    pub together: bool,
+    pub mode: LaunchMode,
     /// (`owner/name`, folder) for each repo.
     pub targets: Vec<(String, PathBuf)>,
-    /// Names the workspace file, so the same group reuses the same file.
-    pub workspace_name: String,
 }
 
 pub(super) async fn detect_launchers(shared: &Shared) {
@@ -50,6 +48,7 @@ pub(super) async fn detect_launchers(shared: &Shared) {
             name: l.spec.name.clone(),
             each: l.can_open_each(),
             together: l.can_open_together(),
+            add: l.spec.add.is_some(),
         })
         .collect();
     *lock(&shared.launchers) = found;
@@ -65,24 +64,34 @@ pub(super) async fn open(shared: &Arc<Shared>, request: LaunchRequest) -> Result
     if request.targets.is_empty() {
         bail!("Nothing to open.");
     }
-    if request.together {
-        let paths: Vec<PathBuf> = request.targets.iter().map(|(_, p)| p.clone()).collect();
-        let workspace = match launcher.spec.workspace {
-            WorkspaceKind::None => None,
-            kind => {
-                let dir = shared.workspaces_dir.clone();
-                let (name, targets) = (request.workspace_name.clone(), request.targets.clone());
-                Some(
-                    spawn_blocking(move || launch::write_workspace(&dir, kind, &name, &targets))
-                        .await??,
-                )
+    match request.mode {
+        LaunchMode::Each => {
+            for (_, path) in &request.targets {
+                let command = launcher.each_command(path)?;
+                spawn_detached(shared, command)?;
             }
-        };
-        let command = launcher.together_command(&paths, workspace.as_deref())?;
-        spawn_detached(shared, command)?;
-    } else {
-        for (_, path) in &request.targets {
-            let command = launcher.each_command(path)?;
+        }
+        LaunchMode::Together { workspace_name } => {
+            let paths: Vec<PathBuf> = request.targets.iter().map(|(_, p)| p.clone()).collect();
+            let workspace = match launcher.spec.workspace {
+                WorkspaceKind::None => None,
+                kind => {
+                    let dir = shared.workspaces_dir.clone();
+                    let targets = request.targets;
+                    Some(
+                        spawn_blocking(move || {
+                            launch::write_workspace(&dir, kind, &workspace_name, &targets)
+                        })
+                        .await??,
+                    )
+                }
+            };
+            let command = launcher.together_command(&paths, workspace.as_deref())?;
+            spawn_detached(shared, command)?;
+        }
+        LaunchMode::AddToWorkspace => {
+            let paths: Vec<PathBuf> = request.targets.into_iter().map(|(_, path)| path).collect();
+            let command = launcher.add_command(&paths)?;
             spawn_detached(shared, command)?;
         }
     }

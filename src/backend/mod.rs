@@ -1410,7 +1410,7 @@ mod tests {
     fn launching_end_to_end() {
         use std::os::unix::fs::PermissionsExt;
 
-        use crate::launch::{LauncherSpec, WorkspaceKind};
+        use crate::launch::{LaunchMode, LauncherSpec, WorkspaceKind};
 
         let base = std::env::temp_dir().join(format!(
             "repository-depot-launch-e2e-{}",
@@ -1437,6 +1437,7 @@ mod tests {
             requires: Vec::new(),
             each: Some("--one {path}".into()),
             together: Some("--ws {workspace}".into()),
+            add: Some("--add {paths}".into()),
             workspace: WorkspaceKind::VsCode,
         };
         let paths = Paths {
@@ -1452,24 +1453,33 @@ mod tests {
             _ => None,
         });
         assert_eq!(&launchers[0].name, "Fake");
-        assert!(launchers[0].each && launchers[0].together);
+        assert!(launchers[0].each && launchers[0].together && launchers[0].add);
 
         let targets = vec![
             ("me/api".to_owned(), PathBuf::from("/code/a/api")),
             ("me/web".to_owned(), PathBuf::from("/code/w/web")),
         ];
-        let request = |launcher: &str, together: bool| {
+        let request = |launcher: &str, mode| {
             Command::Launch(LaunchRequest {
                 launcher: launcher.into(),
-                together,
+                mode,
                 targets: targets.clone(),
-                workspace_name: "lang:rust".into(),
             })
         };
-        backend.send(request("Fake", false));
-        backend.send(request("Fake", true));
-        wait_until("three launches", || {
-            fs::read_to_string(&log).is_ok_and(|text| text.lines().count() == 3)
+        backend.send(request("Fake", LaunchMode::AddToWorkspace));
+        wait_until("one launch to add both folders", || {
+            fs::read_to_string(&log).is_ok_and(|text| text == "--add /code/a/api /code/w/web\n")
+        });
+        assert!(!base.join("data/workspaces").exists());
+        backend.send(request("Fake", LaunchMode::Each));
+        backend.send(request(
+            "Fake",
+            LaunchMode::Together {
+                workspace_name: "lang:rust".into(),
+            },
+        ));
+        wait_until("four launches", || {
+            fs::read_to_string(&log).is_ok_and(|text| text.lines().count() == 4)
         });
         let mut calls: Vec<String> = fs::read_to_string(&log)
             .unwrap()
@@ -1481,6 +1491,7 @@ mod tests {
         assert_eq!(
             calls,
             [
+                "--add /code/a/api /code/w/web".to_owned(),
                 "--one /code/a/api".to_owned(),
                 "--one /code/w/web".to_owned(),
                 format!("--ws {}", workspace.display()),
@@ -1490,7 +1501,7 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&workspace).unwrap()).unwrap();
         assert_eq!(json["folders"][1]["name"], "me/web");
 
-        backend.send(request("Broken", false));
+        backend.send(request("Broken", LaunchMode::Each));
         let failure = wait_for(&backend, "the failure", |event| match event {
             Event::LaunchFailed(message) => Some(message),
             _ => None,
@@ -1500,7 +1511,7 @@ mod tests {
             "{failure}"
         );
 
-        backend.send(request("Nope", false));
+        backend.send(request("Nope", LaunchMode::Each));
         // (The broken editor fails once per repo, so skip its second report.)
         let missing = wait_for(&backend, "the missing launcher", |event| match event {
             Event::LaunchFailed(message) if message.contains("isn't installed") => Some(message),
