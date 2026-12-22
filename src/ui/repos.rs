@@ -1678,7 +1678,7 @@ impl ReposPage {
         let targets = Targets::clones(self.problems_selection.in_order(&order));
         self.panel.show(
             ui,
-            (&mut self.problems_selection, &order),
+            (&self.problems_selection, &order),
             &targets,
             panel_cx,
             Extras::default(),
@@ -2754,17 +2754,26 @@ mod tests {
 
     type State = (ReposPage, Vec<ReposAction>);
 
-    /// VS Code supports all launch modes; Kate only opens each.
+    /// VS Code supports all launch modes; Kate and Konsole open one folder per window.
     fn launchers() -> Vec<LauncherInfo> {
         vec![
             LauncherInfo {
                 name: "VS Code".into(),
+                is_editor: true,
                 each: true,
                 together: true,
                 add: true,
             },
             LauncherInfo {
                 name: "Kate".into(),
+                is_editor: true,
+                each: true,
+                together: false,
+                add: false,
+            },
+            LauncherInfo {
+                name: "Konsole".into(),
+                is_editor: false,
                 each: true,
                 together: false,
                 add: false,
@@ -2807,22 +2816,27 @@ mod tests {
     fn one_clone_selected_shows_its_details_in_the_panel() {
         let mut h = harness(Harness::builder());
         h.run();
-        assert!(h.query_by_label("Nothing selected").is_some());
+        assert!(h.query_by_label("Nothing selected").is_none());
+        assert!(h.query_by_label("Hide").is_none());
+        assert!(h.query_by_label_contains("Select all shown").is_none());
+        assert!(h.query_by_label("Deselect").is_none());
         assert!(h.query_by_label("Remotes").is_none());
         h.get_by_label("facebook/react").click();
         h.run();
-        assert!(h.query_by_label("1 clone selected").is_some());
+        assert!(h.query_by_label("1 clone selected").is_none());
+        assert!(h.query_by_label_contains("Select all shown").is_none());
+        assert!(h.query_by_label("Deselect").is_none());
         assert!(h.query_by_label("Remotes").is_some());
         assert_eq!(
             h.state().0.repositories.selection.single(),
             Some(RowId::Clone(1))
         );
-        h.get_by_label("Deselect").click();
+        h.key_press(egui::Key::Escape);
         h.run();
         assert_eq!(h.state().0.repositories.selection.single(), None);
         assert!(h.query_by_label("Remotes").is_none());
         assert!(
-            h.query_by_label("Nothing selected").is_some(),
+            h.query_by_label("Run command…").is_some(),
             "the panel stays"
         );
     }
@@ -2833,7 +2847,7 @@ mod tests {
         h.run();
         h.get_by_label("facebook/react").click();
         h.run();
-        h.get_by_label("Hide").click();
+        h.get_by_label("Selection (1)").click();
         h.run();
         assert!(h.query_by_label("Remotes").is_none());
         assert!(h.query_by_label("Run command…").is_none());
@@ -2852,10 +2866,11 @@ mod tests {
         // The toggle above the list counts the selection and shows the panel again.
         h.get_by_label("Selection (2)").click();
         h.run();
-        assert!(h.query_by_label("2 clones selected").is_some());
+        assert!(h.query_by_label("Run command…").is_some());
+        assert!(h.query_by_label("2 clones selected").is_none());
         h.get_by_label("Selection (2)").click();
         h.run();
-        assert!(h.query_by_label("2 clones selected").is_none());
+        assert!(h.query_by_label("Run command…").is_none());
         assert_eq!(selected_clones(&h), [1, 5]);
 
         // Hidden in every view; each keeps its own selection.
@@ -2894,7 +2909,7 @@ mod tests {
         assert_eq!(selected_clones(&h), [1], "Escape leaves the field");
 
         // An open menu closes first.
-        h.get_by_label("Open each").click();
+        h.get_by_label("Open in VS Code").click();
         h.run();
         assert!(h.query_by_label("Kate").is_some());
         h.key_press(egui::Key::Escape);
@@ -2906,7 +2921,7 @@ mod tests {
         assert!(selected_clones(&h).is_empty());
 
         // Works with the panel hidden too, and in every view.
-        h.get_by_label("Hide").click();
+        h.get_by_label("Selection (0)").click();
         show_remote_only(&mut h);
         h.run();
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
@@ -2935,12 +2950,11 @@ mod tests {
         assert!(toggle.bottom() < list.top());
         // Nothing between the filters and the list: it all sits in the panel, right of it.
         for label in [
-            "1 repo selected",
-            "Select all shown (4)",
-            "Deselect",
             "Clone",
             "Ignore",
-            "Open each",
+            "Open in VS Code",
+            "Open method",
+            "Open in Konsole",
             "Run command…",
             "Add tag",
         ] {
@@ -2948,10 +2962,9 @@ mod tests {
             assert!(rect.left() > list.right(), "{label} is in the panel");
             assert!(rect.top() > toggle.bottom(), "{label} is under the filters");
         }
-        assert!(h.get_by_label("Select all shown (4)").rect().top() > tags_field.bottom());
         let actions = h.get_by_label("Actions").rect();
         let clone = h.get_by_label("Clone").rect();
-        let open = h.get_by_label("Open each").rect();
+        let open = h.get_by_label("Open in VS Code").rect();
         let tags = h.get_by_label("Add tag").rect();
         assert!(actions.bottom() <= clone.top() && clone.top() <= open.top());
         assert!(open.bottom() < tags.top());
@@ -2993,7 +3006,7 @@ mod tests {
             .click_modifiers(egui::Modifiers::SHIFT);
         h.run();
         assert_eq!(selected_clones(&h), [1, 4, 5, 2]);
-        assert!(h.query_by_label("4 clones selected").is_some());
+        assert!(h.query_by_label("Selection (4)").is_some());
         assert!(h.query_by_label("Remotes").is_none(), "several: no details");
 
         h.get_by_label("notes")
@@ -3008,10 +3021,10 @@ mod tests {
         h.get_by_label("thing").click();
         h.run();
         assert_eq!(selected_clones(&h), [3]);
-        h.get_by_label("Select all shown (5)").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
         assert_eq!(selected_clones(&h), CLONE_ORDER);
-        h.get_by_label("Deselect").click();
+        h.key_press(egui::Key::Escape);
         h.run();
         assert!(selected_clones(&h).is_empty());
     }
@@ -3020,11 +3033,10 @@ mod tests {
     fn filtering_drops_hidden_rows_from_the_selection() {
         let mut h = harness(Harness::builder());
         h.run();
-        h.get_by_label("Select all shown (5)").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
         h.state_mut().0.filter.text = "react".into();
         h.run();
-        assert!(h.query_by_label("2 clones selected").is_some());
         assert!(h.query_by_label("Selection (2)").is_some());
         h.state_mut().0.filter.text.clear();
         h.run();
@@ -3040,33 +3052,46 @@ mod tests {
         h.get_by_label("serde-rs/serde")
             .click_modifiers(egui::Modifiers::COMMAND);
         h.run();
-        h.get_by_label("Open each").click();
+        h.get_by_label("Open in VS Code").click();
         h.run();
+        assert!(h.query_by_label("Konsole").is_none());
+        assert!(h.query_by_label("Open in Kate").is_none());
         h.get_by_label("Kate").click();
         h.run();
-        h.get_by_label("Open together").click();
+        assert!(h.query_by_label("Open in Kate").is_some());
+        assert!(h.query_by_label("Open in VS Code").is_none());
+        assert!(h.state().1.is_empty(), "choosing an editor doesn't open it");
+        h.get_by_label("Open method").click();
         h.run();
-        assert!(
-            h.query_by_label("Kate").is_none(),
-            "Kate can't open several in one window"
-        );
+        assert!(h.query_by_label("New window").is_none());
+        assert!(h.query_by_label("Existing window").is_none());
+        h.get_by_label("All new windows").click();
+        h.run();
+        h.get_by_label("Open in Kate").click();
+        h.run();
         h.get_by_label("VS Code").click();
+        h.run();
+        assert!(h.query_by_label("Open in VS Code").is_some());
+        h.get_by_label("Open method").click();
+        h.run();
+        h.get_by_label("New window").click();
+        h.run();
+        h.get_by_label("Open in Konsole").click();
         h.run();
         h.get_by_label("Run command…").click();
         h.run();
 
         // Over the limit (2 in these tests) asks first.
-        h.get_by_label("Select all shown (5)").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
-        h.get_by_label("Add to editor").click();
+        h.get_by_label("Open method").click();
         h.run();
-        assert!(h.query_by_label("Kate").is_none());
-        h.get_by_label("VS Code").click();
+        h.get_by_label("Existing window").click();
         h.run();
         assert!(h.query_by_label("Open 5 windows in VS Code?").is_none());
-        h.get_by_label("Open each").click();
+        h.get_by_label("Open method").click();
         h.run();
-        h.get_by_label("VS Code").click();
+        h.get_by_label("All new windows").click();
         h.run();
         assert!(h.query_by_label("Open 5 windows in VS Code?").is_some());
         h.get_by_label("Open them").click();
@@ -3084,6 +3109,11 @@ mod tests {
                     mode: LaunchMode::Together {
                         workspace_name: crate::launch::set_name(&[1, 5]),
                     },
+                    clone_ids: vec![1, 5],
+                },
+                ReposAction::Open {
+                    launcher: "Konsole".into(),
+                    mode: LaunchMode::Each,
                     clone_ids: vec![1, 5],
                 },
                 ReposAction::RunOn {
@@ -3108,7 +3138,7 @@ mod tests {
     fn the_panel_tags_the_selected_clones() {
         let mut h = harness(Harness::builder());
         h.run();
-        h.get_by_label("Select all shown (5)").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
         h.get_by_label("Tag").focus();
         h.run();
@@ -3117,7 +3147,7 @@ mod tests {
         h.get_by_label("Add tag").click();
         h.run();
         assert!(
-            h.query_by_label("5 clones selected").is_some(),
+            h.query_by_label("Selection (5)").is_some(),
             "tagging keeps the selection"
         );
         assert_eq!(
@@ -3227,9 +3257,14 @@ mod tests {
         h.run();
         h.get_by_label("Run command…").click();
         h.run();
-        h.get_by_label("Open each").click();
+        h.get_by_label("Open method").click();
         h.run();
-        assert!(h.query_by_label("Kate").is_none(), "the menu is disabled");
+        h.get_by_label("Open in Konsole").click();
+        h.run();
+        assert!(
+            h.query_by_label("New window").is_none(),
+            "the menu is disabled"
+        );
         assert!(h.state().1.is_empty());
     }
 
@@ -3251,7 +3286,7 @@ mod tests {
         h.get_by_label("me/serde")
             .click_modifiers(egui::Modifiers::SHIFT);
         h.run();
-        assert!(h.query_by_label("2 repos selected").is_some());
+        assert!(h.query_by_label("Selection (2)").is_some());
         h.get_by_label("Run command…").click();
         h.run();
         assert_eq!(
@@ -3412,6 +3447,7 @@ mod tests {
                             facts: &facts,
                             launchers: &[LauncherInfo {
                                 name: "VS Code".into(),
+                                is_editor: true,
                                 each: true,
                                 together: true,
                                 add: true,
@@ -3433,9 +3469,10 @@ mod tests {
         h.run();
         h.get_by_label("facebook/react").click();
         h.run();
-        h.get_by_label("Open each").click();
+        h.get_by_label("Open method").click();
         h.run();
-        h.get_by_label("VS Code").click();
+        assert!(h.query_by_label("All new windows").is_none());
+        h.get_by_label("New window").click();
         h.run();
         assert_eq!(
             h.state().1,
@@ -3504,7 +3541,9 @@ mod tests {
         h.state_mut().0.show_remote = true;
         h.run();
         assert!(h.query_by_label("All Repositories (9)").is_some());
-        assert!(h.query_by_label("Select all shown (9)").is_some());
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        assert!(h.query_by_label("Selection (9)").is_some());
         h.get_by_label("facebook/react").click();
         h.run();
         h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Local")
@@ -3512,19 +3551,23 @@ mod tests {
         h.run();
         assert!(h.query_by_label("facebook/react").is_none());
         assert!(h.query_by_label("Selection (0)").is_some());
-        assert!(h.query_by_label("Select all shown (4)").is_some());
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        assert!(h.query_by_label("Selection (4)").is_some());
         h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Remote")
             .click();
         h.run();
         assert!(h.query_by_label("Repository ⏶").is_none());
-        assert!(h.query_by_label("Select all shown (0)").is_some());
+        assert!(h.query_by_label("Selection (0)").is_some());
         assert!(h.query_by_label("All Repositories (9)").is_some());
         h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Local")
             .click();
         h.run();
         assert!(h.query_by_label("me/dotfiles").is_none());
-        assert!(h.query_by_label("Select all shown (5)").is_some());
         assert!(h.query_by_label("Selection (0)").is_some());
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        assert!(h.query_by_label("Selection (5)").is_some());
     }
 
     #[test]
@@ -3557,10 +3600,7 @@ mod tests {
         h.get_by_label("facebook/react")
             .click_modifiers(egui::Modifiers::COMMAND);
         h.run();
-        assert!(
-            h.query_by_label("1 clone and 1 remote repo selected")
-                .is_some()
-        );
+        assert!(h.query_by_label("Selection (2)").is_some());
         assert!(h.query_by_label("View on GitHub").is_none());
         assert!(h.query_by_label("Remotes").is_none());
         h.get_by_label("Run command…").click();
@@ -3591,7 +3631,7 @@ mod tests {
                 },
             ]
         );
-        assert!(h.query_by_label("1 clone selected").is_some());
+        assert!(h.query_by_label("Selection (1)").is_some());
         assert!(h.query_by_label("Remotes").is_some());
         assert!(h.query_by_label("Clone").is_none());
     }
@@ -3698,7 +3738,7 @@ mod tests {
         h.get_by_label("myorg/api")
             .click_modifiers(egui::Modifiers::COMMAND);
         h.run();
-        assert!(h.query_by_label("2 repos selected").is_some());
+        assert!(h.query_by_label("Selection (2)").is_some());
         h.get_by_label("Clone").click();
         h.run_steps(3); // the cloning spinner never settles
         let Some(ReposAction::Clone(ids)) = h.state_mut().1.pop() else {
@@ -3722,7 +3762,7 @@ mod tests {
                 ignored: true
             })
         );
-        assert!(h.query_by_label("Nothing selected").is_some());
+        assert!(h.query_by_label("Selection (0)").is_some());
     }
 
     #[test]
@@ -3740,7 +3780,9 @@ mod tests {
         h.get_by_label("Hide archived").click();
         h.run();
         assert!(h.query_by_label("myorg/website").is_none());
-        assert!(h.query_by_label("Select all shown (3)").is_some());
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        h.run();
+        assert!(h.query_by_label("Selection (3)").is_some());
     }
 
     #[test]
@@ -3951,13 +3993,13 @@ mod tests {
         let mut h = tags_harness(Harness::builder());
         h.state_mut().0.tag_filter = "work".into();
         h.run();
-        h.get_by_label("Select all shown (1)").click();
+        h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
         h.get_by_label("Run command…").click();
         h.run();
-        h.get_by_label("Open together").click();
+        h.get_by_label("Open method").click();
         h.run();
-        h.get_by_label("VS Code").click();
+        h.get_by_label("New window").click();
         h.run();
         // With a search on top, it's no longer just the tag group.
         h.state_mut().0.filter.text = "react".into();
@@ -4003,7 +4045,7 @@ mod tests {
         h.get_by_label("Add tag").click();
         h.run();
         assert!(
-            h.query_by_label("2 repos selected").is_some(),
+            h.query_by_label("Selection (2)").is_some(),
             "tagging keeps the selection"
         );
         h.get_by_label("Tag").focus();
@@ -4581,7 +4623,7 @@ mod tests {
             .unwrap()
             .save(dir.join("clones_selected.png"))
             .unwrap();
-        h.get_by_label("Hide").click();
+        h.get_by_label("Selection (4)").click();
         h.run();
         h.render()
             .unwrap()

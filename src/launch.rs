@@ -80,6 +80,13 @@ pub struct LauncherSpec {
     pub workspace: WorkspaceKind,
 }
 
+impl LauncherSpec {
+    pub fn is_editor(&self) -> bool {
+        // A custom launcher replacing one of these presets keeps its role in the sidebar.
+        !matches!(self.name.as_str(), "Konsole" | "kitty" | "Dolphin")
+    }
+}
+
 fn preset(
     name: &str,
     programs: &[&str],
@@ -585,6 +592,8 @@ mod tests {
         assert_eq!(found[0].program, ["code"], "PATH wins over Flatpak");
         assert_eq!(found[1].program, ["zeditor"], "alternative program names");
         assert_eq!(found[2].program, ["flatpak", "run", "org.kde.kate"]);
+        assert!(found[0].spec.is_editor());
+        assert!(!found[3].spec.is_editor(), "Konsole opens on its own");
         // A full path works too.
         let mine = preset(
             "Mine",
@@ -597,7 +606,11 @@ mod tests {
         // "Neovim in Konsole" needs nvim too.
         fake_program(&bin, "nvim");
         let found = detect_in(&presets(), &[bin], &[flatpaks]);
-        assert!(found.iter().any(|l| l.spec.name == "Neovim in Konsole"));
+        assert!(
+            found
+                .iter()
+                .any(|l| l.spec.name == "Neovim in Konsole" && l.spec.is_editor())
+        );
         fs::remove_dir_all(&base).unwrap();
     }
 

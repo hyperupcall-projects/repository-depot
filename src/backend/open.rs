@@ -15,6 +15,7 @@ use crate::launch::{self, LaunchMode, WorkspaceKind};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LauncherInfo {
     pub name: String,
+    pub is_editor: bool,
     pub each: bool,
     pub together: bool,
     pub add: bool,
@@ -46,6 +47,7 @@ pub(super) async fn detect_launchers(shared: &Shared) {
         .iter()
         .map(|l| LauncherInfo {
             name: l.spec.name.clone(),
+            is_editor: l.spec.is_editor(),
             each: l.can_open_each(),
             together: l.can_open_together(),
             add: l.spec.add.is_some(),

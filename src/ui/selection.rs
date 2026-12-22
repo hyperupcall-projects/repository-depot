@@ -260,21 +260,6 @@ pub enum Rows {
 }
 
 impl Rows {
-    /// `"1 clone"`, `"3 repos"`.
-    fn count(self, n: usize, targets: &Targets) -> String {
-        match self {
-            Rows::Clones => plural(n, "clone", "clones"),
-            Rows::Repos => plural(n, "repo", "repos"),
-            Rows::Mixed if targets.repo_ids.is_empty() => Rows::Clones.count(n, targets),
-            Rows::Mixed if targets.tag_clone_ids.is_empty() => Rows::Repos.count(n, targets),
-            Rows::Mixed => format!(
-                "{} and {}",
-                plural(targets.tag_clone_ids.len(), "clone", "clones"),
-                plural(targets.repo_ids.len(), "remote repo", "remote repos"),
-            ),
-        }
-    }
-
     fn many(self) -> &'static str {
         match self {
             Rows::Clones => "clones",
@@ -331,7 +316,8 @@ pub struct SelectionPanel {
     pub open: bool,
     /// The "Tag" field.
     pub tag_name: String,
-    /// "Open each" over the limit, waiting for a yes: (launcher, clone IDs).
+    editor: Option<String>,
+    /// Opening separate windows over the limit, waiting for a yes: (launcher, clone IDs).
     pending_open: Option<(String, Vec<i64>)>,
     /// Read by `read_keys` at the start of the frame, applied by `update`.
     key: Option<SelectionKey>,
@@ -344,6 +330,7 @@ impl SelectionPanel {
         Self {
             open: true,
             tag_name: String::new(),
+            editor: None,
             pending_open: None,
             key: None,
             typing_in: None,
@@ -413,14 +400,13 @@ impl SelectionPanel {
     pub fn show<Id: Copy + Eq + Hash>(
         &mut self,
         ui: &mut egui::Ui,
-        (selection, shown): (&mut Selection<Id>, &[Id]),
+        (selection, shown): (&Selection<Id>, &[Id]),
         targets: &Targets,
         cx: &PanelContext<'_>,
         extras: Extras<'_>,
         action: &mut Option<ReposAction>,
     ) {
         let mut open = self.open;
-        let mut hide = false;
         egui::Panel::right("selection_panel")
             .resizable(true)
             .default_size(340.0)
@@ -430,69 +416,31 @@ impl SelectionPanel {
                     .id_salt("selection_panel_scroll")
                     .auto_shrink(false)
                     .show(ui, |ui| {
-                        hide = self.contents(ui, (selection, shown), targets, cx, extras, action);
+                        self.contents(ui, (selection, shown), targets, cx, extras, action);
                     });
             });
         // Dragging the edge past the narrowest width hides it too.
-        self.open = open && !hide;
+        self.open = open;
     }
 
-    /// Returns true when Hide was clicked.
     fn contents<Id: Copy + Eq + Hash>(
         &mut self,
         ui: &mut egui::Ui,
-        (selection, shown): (&mut Selection<Id>, &[Id]),
+        (selection, shown): (&Selection<Id>, &[Id]),
         targets: &Targets,
         cx: &PanelContext<'_>,
         extras: Extras<'_>,
         action: &mut Option<ReposAction>,
-    ) -> bool {
+    ) {
         let count = selection.len();
-        let unique = shown.iter().copied().collect::<HashSet<Id>>().len();
-        let group = cx.tag_group.filter(|_| count > 0 && count == unique);
-        let shortcut = |shortcut| ui.ctx().format_shortcut(&shortcut);
-        let (select_all_key, deselect_key) = (shortcut(SELECT_ALL), shortcut(DESELECT));
+        let group = cx
+            .tag_group
+            .filter(|_| count > 0 && count == shown.iter().collect::<HashSet<_>>().len());
 
-        let mut hide = false;
-        ui.add_space(4.0);
-        ui.horizontal(|ui| {
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Min), |ui| {
-                hide = ui
-                    .button("Hide")
-                    .on_hover_text(
-                        "Hide this panel; the selection stays. The Selection button above the \
-                         list shows it again.",
-                    )
-                    .clicked();
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    let heading = match count {
-                        0 => "Nothing selected".to_owned(),
-                        n => format!("{} selected", cx.rows.count(n, targets)),
-                    };
-                    ui.add(egui::Label::new(egui::RichText::new(heading).heading()).wrap());
-                });
-            });
-        });
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .add_enabled(
-                    count < unique,
-                    egui::Button::new(format!("Select all shown ({})", thousands(unique as u64))),
-                )
-                .on_hover_text(&select_all_key)
-                .clicked()
-            {
-                selection.select_all(shown);
-            }
-            if ui
-                .add_enabled(count > 0, egui::Button::new("Deselect"))
-                .on_hover_text(&deselect_key)
-                .clicked()
-            {
-                selection.clear();
-            }
-        });
         if count == 0 {
+            ui.add_space(4.0);
+            let select_all_key = ui.ctx().format_shortcut(&SELECT_ALL);
+            let deselect_key = ui.ctx().format_shortcut(&DESELECT);
             ui.weak(format!(
                 "Click a row to select it, Ctrl-click to add or remove one, Shift-click to \
                  select a range. {select_all_key} selects every row shown, {deselect_key} \
@@ -504,7 +452,7 @@ impl SelectionPanel {
         if let Some(buttons) = extras.buttons {
             ui.horizontal_wrapped(|ui| buttons(ui, action));
         }
-        ui.horizontal_wrapped(|ui| self.open_and_run(ui, targets, (count, group), cx, action));
+        self.open_and_run(ui, targets, (count, group), cx, action);
         self.confirm_open(ui, &targets.clone_ids, action);
 
         section(ui, "Tags");
@@ -519,7 +467,6 @@ impl SelectionPanel {
             ui.separator();
             details(ui, action);
         }
-        hide
     }
 
     /// Open or run a command in the selected clones.
@@ -545,83 +492,95 @@ impl SelectionPanel {
         } else {
             None
         };
-        let each: Vec<&LauncherInfo> = cx.launchers.iter().filter(|l| l.each).collect();
-        let together: Vec<&LauncherInfo> = cx.launchers.iter().filter(|l| l.together).collect();
-        let no_launchers = "No editors found. Add one in Settings.";
-
-        let why_not = blocked
-            .clone()
-            .or_else(|| each.is_empty().then(|| no_launchers.to_owned()));
-        ui.add_enabled_ui(why_not.is_none(), |ui| {
-            ui.menu_button("Open each", |ui| {
-                for launcher in &each {
-                    if ui.button(&launcher.name).clicked() {
-                        if clones.len() > cx.confirm_over {
-                            self.pending_open = Some((launcher.name.clone(), clones.clone()));
-                        } else {
-                            *action = Some(ReposAction::Open {
-                                launcher: launcher.name.clone(),
-                                mode: LaunchMode::Each,
-                                clone_ids: clones.clone(),
-                            });
-                        }
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("One window per clone")
-            .on_disabled_hover_text(why_not.unwrap_or_default());
-        });
-
-        let why_not = blocked.clone().or_else(|| {
-            together
-                .is_empty()
-                .then(|| "No app found that opens several folders in one window".to_owned())
-        });
-        ui.add_enabled_ui(why_not.is_none(), |ui| {
-            ui.menu_button("Open together", |ui| {
-                for launcher in &together {
-                    if ui.button(&launcher.name).clicked() {
-                        let workspace_name = match group {
-                            Some(group) => group.to_owned(),
-                            None => launch::set_name(clones),
-                        };
-                        *action = Some(ReposAction::Open {
-                            launcher: launcher.name.clone(),
-                            mode: LaunchMode::Together { workspace_name },
-                            clone_ids: clones.clone(),
-                        });
-                        ui.close();
-                    }
-                }
-            })
-            .response
-            .on_hover_text("Every clone in one window, for apps that support workspaces")
-            .on_disabled_hover_text(why_not.unwrap_or_default());
-        });
-
-        let mut add = cx.launchers.iter().filter(|l| l.add).peekable();
-        if add.peek().is_some() {
-            ui.add_enabled_ui(blocked.is_none(), |ui| {
-                ui.menu_button("Add to editor", |ui| {
-                    for launcher in add {
-                        if ui.button(&launcher.name).clicked() {
-                            *action = Some(ReposAction::Open {
-                                launcher: launcher.name.clone(),
-                                mode: LaunchMode::AddToWorkspace,
-                                clone_ids: clones.clone(),
-                            });
+        let blocked = blocked.as_deref();
+        let editors = || cx.launchers.iter().filter(|launcher| launcher.is_editor);
+        let mut editor = editors()
+            .find(|launcher| Some(launcher.name.as_str()) == self.editor.as_deref())
+            .or_else(|| editors().next());
+        ui.horizontal_wrapped(|ui| {
+            let no_editors = "No editors found. Add one in Settings.";
+            let label = editor.map_or_else(
+                || "Open in editor".to_owned(),
+                |editor| format!("Open in {}", editor.name),
+            );
+            ui.add_enabled_ui(editor.is_some(), |ui| {
+                ui.menu_button(label, |ui| {
+                    for launcher in editors() {
+                        if ui
+                            .selectable_label(editor == Some(launcher), &launcher.name)
+                            .clicked()
+                        {
+                            self.editor = Some(launcher.name.clone());
+                            editor = Some(launcher);
+                            self.pending_open = None;
                             ui.close();
                         }
                     }
                 })
                 .response
-                .on_hover_text("Add the selected folders to an open workspace")
-                .on_disabled_hover_text(blocked.as_deref().unwrap_or_default());
+                .on_disabled_hover_text(no_editors);
+            });
+            if let Some(editor) = editor {
+                if let Some(mode) =
+                    open_method_menu(ui, "Open method", editor, clones, group, blocked)
+                {
+                    self.open_selection(editor, mode, clones, cx.confirm_over, action);
+                }
+            } else {
+                ui.add_enabled(false, egui::Button::new("Open method"))
+                    .on_disabled_hover_text(no_editors);
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            for launcher in cx.launchers.iter().filter(|launcher| !launcher.is_editor) {
+                let label = format!("Open in {}", launcher.name);
+                let mode = if launcher.each && !launcher.together && !launcher.add {
+                    ui.add_enabled(blocked.is_none(), egui::Button::new(label))
+                        .on_hover_text("Open one window per selected folder")
+                        .on_disabled_hover_text(blocked.unwrap_or_default())
+                        .clicked()
+                        .then_some(LaunchMode::Each)
+                } else {
+                    open_method_menu(ui, &label, launcher, clones, group, blocked)
+                };
+                if let Some(mode) = mode {
+                    self.open_selection(launcher, mode, clones, cx.confirm_over, action);
+                }
+            }
+            Self::run_command(ui, targets, group, cx.view, blocked, action);
+        });
+    }
+
+    fn open_selection(
+        &mut self,
+        launcher: &LauncherInfo,
+        mode: LaunchMode,
+        clones: &[i64],
+        confirm_over: usize,
+        action: &mut Option<ReposAction>,
+    ) {
+        self.pending_open = None;
+        if mode == LaunchMode::Each && clones.len() > confirm_over {
+            self.pending_open = Some((launcher.name.clone(), clones.to_vec()));
+        } else {
+            *action = Some(ReposAction::Open {
+                launcher: launcher.name.clone(),
+                mode,
+                clone_ids: clones.to_vec(),
             });
         }
+    }
 
+    fn run_command(
+        ui: &mut egui::Ui,
+        targets: &Targets,
+        group: Option<&str>,
+        view: &str,
+        blocked: Option<&str>,
+        action: &mut Option<ReposAction>,
+    ) {
+        let clones = &targets.clone_ids;
         if ui
             .add_enabled(blocked.is_none(), egui::Button::new("Run command…"))
             .on_hover_text(format!(
@@ -633,7 +592,7 @@ impl SelectionPanel {
         {
             let label = match group {
                 Some(group) => group.to_owned(),
-                None => format!("{} selection", cx.view),
+                None => format!("{view} selection"),
             };
             *action = Some(ReposAction::RunOn {
                 label,
@@ -651,7 +610,7 @@ impl SelectionPanel {
         }
     }
 
-    /// "Open each" over the limit asks first.
+    /// Opening separate windows over the limit asks first.
     fn confirm_open(
         &mut self,
         ui: &mut egui::Ui,
@@ -736,6 +695,57 @@ impl SelectionPanel {
             }));
         }
     }
+}
+
+fn open_method_menu(
+    ui: &mut egui::Ui,
+    label: &str,
+    launcher: &LauncherInfo,
+    clones: &[i64],
+    group: Option<&str>,
+    blocked: Option<&str>,
+) -> Option<LaunchMode> {
+    ui.add_enabled_ui(blocked.is_none(), |ui| {
+        let menu = ui.menu_button(label, |ui| {
+            let single_window = clones.len() == 1 && launcher.each;
+            let new_window = (launcher.together || single_window)
+                && ui
+                    .button("New window")
+                    .on_hover_text("Open the selection together in one window")
+                    .clicked();
+            let existing_window = launcher.add
+                && ui
+                    .button("Existing window")
+                    .on_hover_text("Add the selected folders to an open workspace")
+                    .clicked();
+            let separate_windows = clones.len() > 1
+                && launcher.each
+                && ui
+                    .button("All new windows")
+                    .on_hover_text("Open one window per selected folder")
+                    .clicked();
+
+            let mode = if new_window && single_window && (group.is_none() || !launcher.together) {
+                LaunchMode::Each
+            } else if new_window {
+                LaunchMode::Together {
+                    workspace_name: group.map_or_else(|| launch::set_name(clones), str::to_owned),
+                }
+            } else if existing_window {
+                LaunchMode::AddToWorkspace
+            } else if separate_windows {
+                LaunchMode::Each
+            } else {
+                return None;
+            };
+            ui.close();
+            Some(mode)
+        });
+        menu.response
+            .on_disabled_hover_text(blocked.unwrap_or_default());
+        menu.inner.flatten()
+    })
+    .inner
 }
 
 /// A part of the panel, under a rule.

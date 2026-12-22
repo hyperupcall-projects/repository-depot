@@ -449,7 +449,7 @@ pub fn forks_view(
     let targets = Targets::repos(state.selection.in_order(&order), cx.clones);
     panel.show(
         ui,
-        (&mut state.selection, &order),
+        (&state.selection, &order),
         &targets,
         panel_cx,
         Extras::default(),
