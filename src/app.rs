@@ -329,22 +329,12 @@ impl App {
                         "Not signed in to GitHub. Add a token in Settings.",
                     );
                 }
-                AuthState::SignedIn { viewer, rate, .. } => {
-                    ui.label(format!("Signed in as {}", viewer.login));
-                    ui.weak("·");
-                    ui.weak(format!(
-                        "{} of {} API points left",
-                        thousands(rate.remaining),
-                        thousands(rate.limit)
-                    ))
-                    .on_hover_text(format!("Resets at {}", rate.reset_at));
-                }
+                AuthState::SignedIn { .. } => {}
                 AuthState::Failed { error, .. } => {
                     ui.colored_label(ui.visuals().error_fg_color, "GitHub sign-in failed")
                         .on_hover_text(error);
                 }
             }
-            ui.separator();
             self.log.status(ui);
         });
     }
@@ -369,18 +359,9 @@ fn log_entries(event: &Event, logged_last_sync: &mut bool) -> Vec<Entry> {
                 AuthState::NoToken { .. } => {
                     Entry::warning("Not signed in to GitHub. Add a token in Settings.")
                 }
-                AuthState::SignedIn {
-                    viewer,
-                    rate,
-                    source,
-                    ..
-                } => {
-                    Entry::info(format!("Signed in to GitHub as {}", viewer.login)).detail(format!(
-                        "Token from {}. {} of {} API points left.",
-                        source.describe(),
-                        thousands(rate.remaining),
-                        thousands(rate.limit)
-                    ))
+                AuthState::SignedIn { viewer, source, .. } => {
+                    Entry::info(format!("Signed into GitHub as {}", viewer.login))
+                        .detail(format!("Token from {}.", source.describe()))
                 }
                 AuthState::Failed { error, .. } => {
                     Entry::error("GitHub sign-in failed").detail(error)
@@ -460,7 +441,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.strong("Repository Depot");
+                ui.label(egui::RichText::new("Repository Depot").size(21.0).strong());
                 ui.separator();
                 for tab in Tab::ALL {
                     let running = self.runner.running_count();
@@ -469,7 +450,7 @@ impl eframe::App for App {
                     } else {
                         tab.label().to_owned()
                     };
-                    ui.selectable_value(&mut self.tab, tab, label);
+                    ui.selectable_value(&mut self.tab, tab, egui::RichText::new(label).size(17.0));
                 }
             });
         });
@@ -642,8 +623,12 @@ mod tests {
                     Level::Warning,
                     "Couldn't read the system keyring".to_owned()
                 ),
-                (Level::Info, "Signed in to GitHub as someone".to_owned()),
+                (Level::Info, "Signed into GitHub as someone".to_owned()),
             ]
+        );
+        assert_eq!(
+            log_entries(&signed_in, &mut flag)[1].detail.as_deref(),
+            Some("Token from the gh CLI."),
         );
         let failed = Event::Auth(AuthState::Failed {
             source: None,

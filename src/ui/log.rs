@@ -111,14 +111,15 @@ impl LogView {
 
             let button = match self.entries.last() {
                 Some(entry) => {
-                    let color = level_color(ui.visuals(), entry.level);
-                    let icon = RichText::new(entry.level.icon()).color(color);
                     let message = RichText::new(&entry.message);
-                    let message = match entry.level {
-                        Level::Info => message,
-                        _ => message.color(color),
-                    };
-                    egui::Button::new((icon, message.atom_shrink(true)))
+                    match entry.level {
+                        Level::Info => egui::Button::new(message),
+                        level => {
+                            let color = level_color(ui.visuals(), level);
+                            let icon = RichText::new(level.icon()).color(color);
+                            egui::Button::new((icon, message.color(color).atom_shrink(true)))
+                        }
+                    }
                 }
                 None => egui::Button::new(RichText::new("Nothing logged yet").weak()),
             };
@@ -303,11 +304,7 @@ mod tests {
         builder.with_size([900.0, 420.0]).build_ui_state(
             |ui, log: &mut LogView| {
                 egui::Panel::bottom("status").show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.label("Signed in as someone");
-                        ui.separator();
-                        log.status(ui);
-                    });
+                    ui.horizontal(|ui| log.status(ui));
                 });
                 let rect = ui.available_rect_before_wrap();
                 log.handle_escape(ui);
@@ -368,7 +365,7 @@ mod tests {
         sample(h.state_mut());
         h.run();
         assert!(
-            h.query_by_label_contains("Synced with GitHub in 2m 05s")
+            h.query_by_label("Synced with GitHub in 2m 05s: 1,203 repos listed, 2 new forks")
                 .is_some()
         );
         assert!(h.query_by_label_contains("Scanned 412 clones").is_none());
