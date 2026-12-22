@@ -19,6 +19,7 @@ pub struct LauncherInfo {
     pub each: bool,
     pub together: bool,
     pub add: bool,
+    pub project: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -51,6 +52,7 @@ pub(super) async fn detect_launchers(shared: &Shared) {
             each: l.can_open_each(),
             together: l.can_open_together(),
             add: l.spec.add.is_some(),
+            project: l.spec.project.is_some(),
         })
         .collect();
     *lock(&shared.launchers) = found;
@@ -95,6 +97,12 @@ pub(super) async fn open(shared: &Arc<Shared>, request: LaunchRequest) -> Result
             let paths: Vec<PathBuf> = request.targets.into_iter().map(|(_, path)| path).collect();
             let command = launcher.add_command(&paths)?;
             spawn_detached(shared, command)?;
+        }
+        LaunchMode::AddProjects => {
+            for (_, path) in &request.targets {
+                let command = launcher.project_command(path)?;
+                spawn_detached(shared, command)?;
+            }
         }
     }
     Ok(())

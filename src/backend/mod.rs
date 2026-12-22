@@ -1438,6 +1438,7 @@ mod tests {
             each: Some("--one {path}".into()),
             together: Some("--ws {workspace}".into()),
             add: Some("--add {paths}".into()),
+            project: Some("--project {path}".into()),
             workspace: WorkspaceKind::VsCode,
         };
         let paths = Paths {
@@ -1471,6 +1472,7 @@ mod tests {
             fs::read_to_string(&log).is_ok_and(|text| text == "--add /code/a/api /code/w/web\n")
         });
         assert!(!base.join("data/workspaces").exists());
+        backend.send(request("Fake", LaunchMode::AddProjects));
         backend.send(request("Fake", LaunchMode::Each));
         backend.send(request(
             "Fake",
@@ -1478,8 +1480,8 @@ mod tests {
                 workspace_name: "lang:rust".into(),
             },
         ));
-        wait_until("four launches", || {
-            fs::read_to_string(&log).is_ok_and(|text| text.lines().count() == 4)
+        wait_until("six launches", || {
+            fs::read_to_string(&log).is_ok_and(|text| text.lines().count() == 6)
         });
         let mut calls: Vec<String> = fs::read_to_string(&log)
             .unwrap()
@@ -1494,6 +1496,8 @@ mod tests {
                 "--add /code/a/api /code/w/web".to_owned(),
                 "--one /code/a/api".to_owned(),
                 "--one /code/w/web".to_owned(),
+                "--project /code/a/api".to_owned(),
+                "--project /code/w/web".to_owned(),
                 format!("--ws {}", workspace.display()),
             ]
         );

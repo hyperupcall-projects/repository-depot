@@ -52,6 +52,8 @@ pub enum LaunchMode {
         workspace_name: String,
     },
     AddToWorkspace,
+    /// Each folder becomes its own project in a window that's already open.
+    AddProjects,
 }
 
 /// An app that can open repos. Arguments use `{path}` (one folder), `{paths}` (every folder,
@@ -76,6 +78,9 @@ pub struct LauncherSpec {
     /// Arguments to add folders to an open workspace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub add: Option<String>,
+    /// Arguments to open one repo as a separate project in an open window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
     #[serde(default)]
     pub workspace: WorkspaceKind,
 }
@@ -102,6 +107,7 @@ fn preset(
         each: each.map(str::to_owned),
         together: together.map(|(args, _)| args.to_owned()),
         add: None,
+        project: None,
         workspace: together.map_or(WorkspaceKind::None, |(_, kind)| kind),
     }
 }
@@ -142,6 +148,8 @@ pub fn presets() -> Vec<LauncherSpec> {
         },
         LauncherSpec {
             add: Some("--add {paths}".to_owned()),
+            // One folder per call: Zed makes a single project of all the paths it gets at once.
+            project: Some("--existing {path}".to_owned()),
             ..preset(
                 "Zed",
                 &["zed", "zeditor", "zedit"],
@@ -302,6 +310,16 @@ impl Launcher {
         self.command(args, paths, None)
     }
 
+    /// The command line for one repo as a separate project in an open window.
+    pub fn project_command(&self, path: &Path) -> Result<Vec<String>> {
+        let args = self
+            .spec
+            .project
+            .as_deref()
+            .context("this app can't open separate projects in one window")?;
+        self.command(args, &[path.to_path_buf()], None)
+    }
+
     fn command(
         &self,
         args: &str,
@@ -425,7 +443,11 @@ pub fn validate(spec: &LauncherSpec) -> Result<(), String> {
     if spec.programs.iter().all(|p| p.trim().is_empty()) {
         return Err("needs a program".into());
     }
-    if spec.each.is_none() && spec.together.is_none() && spec.add.is_none() {
+    if spec.each.is_none()
+        && spec.together.is_none()
+        && spec.add.is_none()
+        && spec.project.is_none()
+    {
         return Err("needs arguments for at least one way to open repos".into());
     }
     if let Some(each) = &spec.each {
@@ -455,6 +477,15 @@ pub fn validate(spec: &LauncherSpec) -> Result<(), String> {
         }
         if args.iter().any(|arg| arg.contains("{workspace}")) {
             return Err("its \"Add to editor\" arguments can't use {workspace}".into());
+        }
+    }
+    if let Some(project) = &spec.project {
+        split_args(project).map_err(|e| e.to_string())?;
+        if !project.contains("{path}") {
+            return Err("its \"Add as project\" arguments need {path}".into());
+        }
+        if project.contains("{workspace}") {
+            return Err("its \"Add as project\" arguments can't use {workspace}".into());
         }
     }
     Ok(())
@@ -671,6 +702,15 @@ mod tests {
                 [program, "--add", "/code/r/react", "/code/local repo"]
             );
         }
+        assert_eq!(
+            launcher("Zed", "zed").project_command(&paths[1]).unwrap(),
+            ["zed", "--existing", "/code/local repo"]
+        );
+        assert!(
+            launcher("VS Code", "code")
+                .project_command(&paths[0])
+                .is_err()
+        );
     }
 
     #[test]
@@ -729,7 +769,12 @@ mod tests {
                 .unwrap_err()
                 .contains("can't use {workspace}")
         );
-        spec.add = Some("--add {paths}".into());
+        spec.add = None;
+        spec.project = Some("--existing {path}".into());
+        assert!(validate(&spec).is_ok());
+        spec.project = Some("--existing".into());
+        assert!(validate(&spec).unwrap_err().contains("{path}"));
+        spec.project = Some("--existing {path}".into());
         spec.name = " ".into();
         assert!(validate(&spec).is_err());
     }

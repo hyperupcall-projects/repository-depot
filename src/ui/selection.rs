@@ -494,60 +494,78 @@ impl SelectionPanel {
         };
         let blocked = blocked.as_deref();
         let editors = || cx.launchers.iter().filter(|launcher| launcher.is_editor);
-        let mut editor = editors()
+        let editor = editors()
             .find(|launcher| Some(launcher.name.as_str()) == self.editor.as_deref())
             .or_else(|| editors().next());
-        ui.horizontal_wrapped(|ui| {
+        action_row(ui, "Editor", |ui| {
             let no_editors = "No editors found. Add one in Settings.";
-            let label = editor.map_or_else(
-                || "Open in editor".to_owned(),
-                |editor| format!("Open in {}", editor.name),
-            );
+            let mut chosen_editor = editor;
+            let name = editor.map_or("Choose editor", |editor| editor.name.as_str());
             ui.add_enabled_ui(editor.is_some(), |ui| {
-                ui.menu_button(label, |ui| {
+                ui.menu_button((name, menu_caret()), |ui| {
                     for launcher in editors() {
                         if ui
                             .selectable_label(editor == Some(launcher), &launcher.name)
                             .clicked()
                         {
                             self.editor = Some(launcher.name.clone());
-                            editor = Some(launcher);
+                            chosen_editor = Some(launcher);
                             self.pending_open = None;
                             ui.close();
                         }
                     }
                 })
                 .response
+                .on_hover_text("Choose the editor")
                 .on_disabled_hover_text(no_editors);
             });
-            if let Some(editor) = editor {
-                if let Some(mode) =
-                    open_method_menu(ui, "Open method", editor, clones, group, blocked)
+            if let Some(editor) = chosen_editor {
+                if let Some(mode) = open_method_menu(ui, "Open…", editor, clones, group, blocked)
                 {
                     self.open_selection(editor, mode, clones, cx.confirm_over, action);
                 }
             } else {
-                ui.add_enabled(false, egui::Button::new("Open method"))
+                ui.add_enabled(false, egui::Button::new(("Open…", menu_caret())))
                     .on_disabled_hover_text(no_editors);
             }
         });
 
-        ui.horizontal_wrapped(|ui| {
-            for launcher in cx.launchers.iter().filter(|launcher| !launcher.is_editor) {
-                let label = format!("Open in {}", launcher.name);
-                let mode = if launcher.each && !launcher.together && !launcher.add {
-                    ui.add_enabled(blocked.is_none(), egui::Button::new(label))
-                        .on_hover_text("Open one window per selected folder")
-                        .on_disabled_hover_text(blocked.unwrap_or_default())
-                        .clicked()
-                        .then_some(LaunchMode::Each)
-                } else {
-                    open_method_menu(ui, &label, launcher, clones, group, blocked)
-                };
-                if let Some(mode) = mode {
-                    self.open_selection(launcher, mode, clones, cx.confirm_over, action);
-                }
+        // Dolphin opens folders. The other built-in non-editor launchers are terminals.
+        for (title, folders) in [("Folders", true), ("Terminal", false)] {
+            let launchers = || {
+                cx.launchers.iter().filter(|launcher| {
+                    !launcher.is_editor && (launcher.name == "Dolphin") == folders
+                })
+            };
+            if launchers().next().is_some() {
+                ui.separator();
+                action_row(ui, title, |ui| {
+                    for launcher in launchers() {
+                        let mode = if launcher.each
+                            && !launcher.together
+                            && !launcher.add
+                            && !launcher.project
+                        {
+                            ui.add_enabled(blocked.is_none(), egui::Button::new(&launcher.name))
+                                .on_hover_text(format!(
+                                    "Open one {} window per selected folder",
+                                    launcher.name
+                                ))
+                                .on_disabled_hover_text(blocked.unwrap_or_default())
+                                .clicked()
+                                .then_some(LaunchMode::Each)
+                        } else {
+                            open_method_menu(ui, &launcher.name, launcher, clones, group, blocked)
+                        };
+                        if let Some(mode) = mode {
+                            self.open_selection(launcher, mode, clones, cx.confirm_over, action);
+                        }
+                    }
+                });
             }
+        }
+        ui.separator();
+        action_row(ui, "Runner", |ui| {
             Self::run_command(ui, targets, group, cx.view, blocked, action);
         });
     }
@@ -697,6 +715,31 @@ impl SelectionPanel {
     }
 }
 
+fn action_row(ui: &mut egui::Ui, title: &str, add_contents: impl FnOnce(&mut egui::Ui)) {
+    ui.horizontal(|ui| {
+        let label_width = 58.0;
+        ui.allocate_ui_with_layout(
+            egui::vec2(label_width, ui.spacing().interact_size.y),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(label_width);
+                ui.weak(title);
+            },
+        );
+        ui.horizontal_wrapped(add_contents);
+    });
+}
+
+fn menu_caret() -> egui::Atom<'static> {
+    egui::Atom::paint([8.0, 4.0], |ui, args| {
+        ui.painter().add(egui::Shape::rotated_triangle(
+            args.rect,
+            0.0,
+            args.fallback_text_color,
+        ));
+    })
+}
+
 fn open_method_menu(
     ui: &mut egui::Ui,
     label: &str,
@@ -706,40 +749,92 @@ fn open_method_menu(
     blocked: Option<&str>,
 ) -> Option<LaunchMode> {
     ui.add_enabled_ui(blocked.is_none(), |ui| {
-        let menu = ui.menu_button(label, |ui| {
+        let menu = ui.menu_button((label, menu_caret()), |ui| {
+            let multiple = clones.len() > 1;
             let single_window = clones.len() == 1 && launcher.each;
-            let new_window = (launcher.together || single_window)
-                && ui
-                    .button("New window")
-                    .on_hover_text("Open the selection together in one window")
-                    .clicked();
-            let existing_window = launcher.add
-                && ui
-                    .button("Existing window")
-                    .on_hover_text("Add the selected folders to an open workspace")
-                    .clicked();
-            let separate_windows = clones.len() > 1
-                && launcher.each
-                && ui
-                    .button("All new windows")
-                    .on_hover_text("Open one window per selected folder")
-                    .clicked();
+            let new_window = launcher.together || single_window;
+            let separate_windows = multiple && launcher.each;
+            let current_window = launcher.add || launcher.project;
+            let mut mode = None;
 
-            let mode = if new_window && single_window && (group.is_none() || !launcher.together) {
-                LaunchMode::Each
-            } else if new_window {
-                LaunchMode::Together {
-                    workspace_name: group.map_or_else(|| launch::set_name(clones), str::to_owned),
+            if current_window {
+                ui.weak("Current window");
+                let project_label = if multiple {
+                    "Open as separate projects"
+                } else {
+                    "Open as a separate project"
+                };
+                if launcher.project
+                    && ui
+                        .button(egui::RichText::new(project_label).strong())
+                        .on_hover_text(
+                            "Open each selected folder as its own project in the same window",
+                        )
+                        .clicked()
+                {
+                    mode = Some(LaunchMode::AddProjects);
                 }
-            } else if existing_window {
-                LaunchMode::AddToWorkspace
-            } else if separate_windows {
-                LaunchMode::Each
-            } else {
-                return None;
-            };
-            ui.close();
-            Some(mode)
+                let destination = if launcher.project {
+                    "project"
+                } else {
+                    "workspace"
+                };
+                if launcher.add
+                    && ui
+                        .button(format!("Add to current {destination}"))
+                        .on_hover_text(format!(
+                            "Add the selected folders to the active {destination}"
+                        ))
+                        .clicked()
+                {
+                    mode = Some(LaunchMode::AddToWorkspace);
+                }
+            }
+
+            if new_window || separate_windows {
+                if current_window {
+                    ui.separator();
+                }
+                ui.weak(if multiple {
+                    "New windows"
+                } else {
+                    "New window"
+                });
+                let new_label = match (multiple, launcher.project) {
+                    (true, true) => "Open as one new project",
+                    (true, false) => "Open together in a new window",
+                    (false, _) => "Open in a new window",
+                };
+                if new_window
+                    && ui
+                        .button(new_label)
+                        .on_hover_text("Open the selection together in one window")
+                        .clicked()
+                {
+                    mode = Some(
+                        if single_window && (group.is_none() || !launcher.together) {
+                            LaunchMode::Each
+                        } else {
+                            LaunchMode::Together {
+                                workspace_name: group
+                                    .map_or_else(|| launch::set_name(clones), str::to_owned),
+                            }
+                        },
+                    );
+                }
+                if separate_windows
+                    && ui
+                        .button("Open in separate windows")
+                        .on_hover_text("Open one window per selected folder")
+                        .clicked()
+                {
+                    mode = Some(LaunchMode::Each);
+                }
+            }
+            if mode.is_some() {
+                ui.close();
+            }
+            mode
         });
         menu.response
             .on_disabled_hover_text(blocked.unwrap_or_default());

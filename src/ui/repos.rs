@@ -2754,15 +2754,16 @@ mod tests {
 
     type State = (ReposPage, Vec<ReposAction>);
 
-    /// VS Code supports all launch modes; Kate and Konsole open one folder per window.
+    /// Zed supports all launch modes. VS Code can gather folders into a workspace.
     fn launchers() -> Vec<LauncherInfo> {
         vec![
             LauncherInfo {
-                name: "VS Code".into(),
+                name: "Zed".into(),
                 is_editor: true,
                 each: true,
                 together: true,
                 add: true,
+                project: true,
             },
             LauncherInfo {
                 name: "Kate".into(),
@@ -2770,6 +2771,23 @@ mod tests {
                 each: true,
                 together: false,
                 add: false,
+                project: false,
+            },
+            LauncherInfo {
+                name: "VS Code".into(),
+                is_editor: true,
+                each: true,
+                together: true,
+                add: true,
+                project: false,
+            },
+            LauncherInfo {
+                name: "Dolphin".into(),
+                is_editor: false,
+                each: true,
+                together: false,
+                add: false,
+                project: false,
             },
             LauncherInfo {
                 name: "Konsole".into(),
@@ -2777,6 +2795,7 @@ mod tests {
                 each: true,
                 together: false,
                 add: false,
+                project: false,
             },
         ]
     }
@@ -2909,7 +2928,7 @@ mod tests {
         assert_eq!(selected_clones(&h), [1], "Escape leaves the field");
 
         // An open menu closes first.
-        h.get_by_label("Open in VS Code").click();
+        h.get_by_label("Zed").click();
         h.run();
         assert!(h.query_by_label("Kate").is_some());
         h.key_press(egui::Key::Escape);
@@ -2952,9 +2971,10 @@ mod tests {
         for label in [
             "Clone",
             "Ignore",
-            "Open in VS Code",
-            "Open method",
-            "Open in Konsole",
+            "Zed",
+            "Open…",
+            "Dolphin",
+            "Konsole",
             "Run command…",
             "Add tag",
         ] {
@@ -2964,10 +2984,28 @@ mod tests {
         }
         let actions = h.get_by_label("Actions").rect();
         let clone = h.get_by_label("Clone").rect();
-        let open = h.get_by_label("Open in VS Code").rect();
+        let open = h.get_by_label("Zed").rect();
         let tags = h.get_by_label("Add tag").rect();
         assert!(actions.bottom() <= clone.top() && clone.top() <= open.top());
         assert!(open.bottom() < tags.top());
+        for (title, control) in [
+            ("Editor", "Zed"),
+            ("Folders", "Dolphin"),
+            ("Terminal", "Konsole"),
+        ] {
+            let target = h.get_by_label(control).rect();
+            let label = h.get_by_label(title).rect();
+            assert!(label.right() < target.left(), "{title} labels {control}");
+            assert!(
+                target.y_range().contains(label.center().y),
+                "{title} is on the same row"
+            );
+            assert_eq!(
+                target.left(),
+                open.left(),
+                "{control} aligns with the editor"
+            );
+        }
     }
 
     /// Local Clones, top to bottom.
@@ -3052,31 +3090,47 @@ mod tests {
         h.get_by_label("serde-rs/serde")
             .click_modifiers(egui::Modifiers::COMMAND);
         h.run();
-        h.get_by_label("Open in VS Code").click();
+        h.get_by_label("Zed").click();
         h.run();
-        assert!(h.query_by_label("Konsole").is_none());
-        assert!(h.query_by_label("Open in Kate").is_none());
+        assert_eq!(h.query_all_by_label("Konsole").count(), 1);
         h.get_by_label("Kate").click();
         h.run();
-        assert!(h.query_by_label("Open in Kate").is_some());
-        assert!(h.query_by_label("Open in VS Code").is_none());
+        assert!(h.query_by_label("Kate").is_some());
+        assert!(h.query_by_label("Zed").is_none());
         assert!(h.state().1.is_empty(), "choosing an editor doesn't open it");
-        h.get_by_label("Open method").click();
+        h.get_by_label("Open…").click();
         h.run();
-        assert!(h.query_by_label("New window").is_none());
-        assert!(h.query_by_label("Existing window").is_none());
-        h.get_by_label("All new windows").click();
+        assert!(h.query_by_label("New windows").is_some());
+        assert!(h.query_by_label("Current window").is_none());
+        assert!(h.query_by_label("Open as one new project").is_none());
+        assert!(h.query_by_label("Add to current project").is_none());
+        assert!(h.query_by_label("Open as separate projects").is_none());
+        h.get_by_label("Open in separate windows").click();
         h.run();
-        h.get_by_label("Open in Kate").click();
+        h.get_by_label("Kate").click();
         h.run();
-        h.get_by_label("VS Code").click();
+        h.get_by_label("Zed").click();
         h.run();
-        assert!(h.query_by_label("Open in VS Code").is_some());
-        h.get_by_label("Open method").click();
+        assert!(h.query_by_label("Zed").is_some());
+        h.get_by_label("Open…").click();
         h.run();
-        h.get_by_label("New window").click();
+        let ordered_menu = [
+            "Current window",
+            "Open as separate projects",
+            "Add to current project",
+            "New windows",
+            "Open as one new project",
+            "Open in separate windows",
+        ];
+        for labels in ordered_menu.windows(2) {
+            assert!(
+                h.get_by_label(labels[0]).rect().bottom() <= h.get_by_label(labels[1]).rect().top(),
+                "{labels:?} are in window order"
+            );
+        }
+        h.get_by_label("Open as one new project").click();
         h.run();
-        h.get_by_label("Open in Konsole").click();
+        h.get_by_label("Konsole").click();
         h.run();
         h.get_by_label("Run command…").click();
         h.run();
@@ -3084,16 +3138,20 @@ mod tests {
         // Over the limit (2 in these tests) asks first.
         h.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
         h.run();
-        h.get_by_label("Open method").click();
+        h.get_by_label("Open…").click();
         h.run();
-        h.get_by_label("Existing window").click();
+        h.get_by_label("Add to current project").click();
         h.run();
-        assert!(h.query_by_label("Open 5 windows in VS Code?").is_none());
-        h.get_by_label("Open method").click();
+        h.get_by_label("Open…").click();
         h.run();
-        h.get_by_label("All new windows").click();
+        h.get_by_label("Open as separate projects").click();
         h.run();
-        assert!(h.query_by_label("Open 5 windows in VS Code?").is_some());
+        assert!(h.query_by_label("Open 5 windows in Zed?").is_none());
+        h.get_by_label("Open…").click();
+        h.run();
+        h.get_by_label("Open in separate windows").click();
+        h.run();
+        assert!(h.query_by_label("Open 5 windows in Zed?").is_some());
         h.get_by_label("Open them").click();
         h.run();
         assert_eq!(
@@ -3105,7 +3163,7 @@ mod tests {
                     clone_ids: vec![1, 5],
                 },
                 ReposAction::Open {
-                    launcher: "VS Code".into(),
+                    launcher: "Zed".into(),
                     mode: LaunchMode::Together {
                         workspace_name: crate::launch::set_name(&[1, 5]),
                     },
@@ -3121,12 +3179,17 @@ mod tests {
                     clone_ids: vec![1, 5],
                 },
                 ReposAction::Open {
-                    launcher: "VS Code".into(),
+                    launcher: "Zed".into(),
                     mode: LaunchMode::AddToWorkspace,
                     clone_ids: CLONE_ORDER.to_vec(),
                 },
                 ReposAction::Open {
-                    launcher: "VS Code".into(),
+                    launcher: "Zed".into(),
+                    mode: LaunchMode::AddProjects,
+                    clone_ids: CLONE_ORDER.to_vec(),
+                },
+                ReposAction::Open {
+                    launcher: "Zed".into(),
                     mode: LaunchMode::Each,
                     clone_ids: CLONE_ORDER.to_vec(),
                 },
@@ -3257,12 +3320,12 @@ mod tests {
         h.run();
         h.get_by_label("Run command…").click();
         h.run();
-        h.get_by_label("Open method").click();
+        h.get_by_label("Open…").click();
         h.run();
-        h.get_by_label("Open in Konsole").click();
+        h.get_by_label("Konsole").click();
         h.run();
         assert!(
-            h.query_by_label("New window").is_none(),
+            h.query_by_label("Open in a new window").is_none(),
             "the menu is disabled"
         );
         assert!(h.state().1.is_empty());
@@ -3451,6 +3514,7 @@ mod tests {
                                 each: true,
                                 together: true,
                                 add: true,
+                                project: false,
                             }],
                             confirm_over: 10,
                         };
@@ -3469,10 +3533,10 @@ mod tests {
         h.run();
         h.get_by_label("facebook/react").click();
         h.run();
-        h.get_by_label("Open method").click();
+        h.get_by_label("Open…").click();
         h.run();
-        assert!(h.query_by_label("All new windows").is_none());
-        h.get_by_label("New window").click();
+        assert!(h.query_by_label("Open in separate windows").is_none());
+        h.get_by_label("Open in a new window").click();
         h.run();
         assert_eq!(
             h.state().1,
@@ -3997,9 +4061,15 @@ mod tests {
         h.run();
         h.get_by_label("Run command…").click();
         h.run();
-        h.get_by_label("Open method").click();
+        h.get_by_label("Zed").click();
         h.run();
-        h.get_by_label("New window").click();
+        h.get_by_label("VS Code").click();
+        h.run();
+        h.get_by_label("Open…").click();
+        h.run();
+        assert!(h.query_by_label("Add to current workspace").is_some());
+        assert!(h.query_by_label("Open as a separate project").is_none());
+        h.get_by_label("Open in a new window").click();
         h.run();
         // With a search on top, it's no longer just the tag group.
         h.state_mut().0.filter.text = "react".into();
