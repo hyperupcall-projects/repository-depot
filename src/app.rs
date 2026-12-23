@@ -199,6 +199,7 @@ impl App {
             Event::ImportSearching => self.repos.import_searching(),
             Event::ImportPreview(result) => self.repos.import_preview(result),
             Event::ImportUrlFinished(result) => self.repos.import_url_finished(result),
+            Event::LayoutMovesFinished(result) => self.repos.layout_moves_finished(result),
         }
     }
 
@@ -240,6 +241,7 @@ impl App {
             }
             ReposAction::ImportUrl(url) => self.backend.send(Command::ImportUrl(url)),
             ReposAction::Import(moves) => self.backend.send(Command::Import(moves)),
+            ReposAction::MoveIntoPlace(moves) => self.backend.send(Command::MoveIntoPlace(moves)),
             ReposAction::Tags(action) => self.handle_tags_action(action),
             ReposAction::Open {
                 launcher,
@@ -418,6 +420,8 @@ fn log_entries(event: &Event, logged_last_sync: &mut bool) -> Vec<Entry> {
         Event::ImportUrlFinished(Err(e)) => {
             Entry::error("Couldn't import the repository").detail(e)
         }
+        Event::LayoutMovesFinished(Ok(message)) => Entry::info(message),
+        Event::LayoutMovesFinished(Err(message)) => Entry::error(message),
         _ => return entries,
     };
     entries.push(entry);

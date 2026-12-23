@@ -5,9 +5,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use eframe::egui;
-use egui_extras::{Column, TableBuilder};
+use egui_extras::{Column, TableBuilder, TableRow};
 
-use crate::backend::{ImportMove, LauncherInfo, SyncReport};
+use crate::backend::{ImportMove, LauncherInfo, LayoutMove, SyncReport};
 use crate::db::github::RepoSummary;
 use crate::db::{Catalog, ForkDecision, RepoRow};
 use crate::git::import::ImportPreview;
@@ -22,9 +22,7 @@ use crate::ui::import::ImportPage;
 use crate::ui::remote_list::{
     self, ForkShow, ForksContext, ForksState, SortKey as RepoColumn, SourceFilter,
 };
-use crate::ui::selection::{
-    Extras, PanelContext, Rows, Selection, SelectionPanel, Targets, selectable_row,
-};
+use crate::ui::selection::{Extras, PanelContext, Rows, Selection, SelectionPanel, Targets};
 use crate::ui::tags::{TagsAction, TagsContext, TagsPage, tag_summary};
 use crate::ui::{present_first, sort_header, thousands};
 
@@ -65,6 +63,7 @@ pub enum ReposAction {
     },
     ImportUrl(String),
     Import(Vec<ImportMove>),
+    MoveIntoPlace(Vec<LayoutMove>),
     /// Tag changes, for a clone from its details or for the selected rows.
     Tags(TagsAction),
     /// Open the selected clones in an editor or another app.
@@ -325,9 +324,33 @@ impl ProblemKind {
                 "The main remote isn't on GitHub. These still count as clones and can be tagged."
             }
             ProblemKind::OutOfLayout => {
-                "Not at <letter>/<repo name>. Moving them goes through Import, which shows where each one will go first."
+                "Move these clones to <letter>/<repo name>. If a folder is taken, a numbered suffix is added."
             }
             ProblemKind::GitError => "git failed when reading these folders.",
+        }
+    }
+
+    fn field(self) -> Option<(&'static str, f32)> {
+        Some(match self {
+            Self::NoMainRemote => ("Configured remotes", 125.0),
+            Self::Renamed => ("New repository", 105.0),
+            Self::MissingUpstream => ("Parent repository", 115.0),
+            Self::OutOfLayout => ("Expected folder", 110.0),
+            Self::NotHosted => ("Remote URL", 85.0),
+            Self::OtherHost => ("Host", 65.0),
+            Self::GitError => ("Git error", 115.0),
+            Self::NoRemotes | Self::NotOnGitHub | Self::NotListed => return None,
+        })
+    }
+
+    fn actions_width(self) -> f32 {
+        match self {
+            Self::NoMainRemote => 255.0,
+            Self::MissingUpstream => 240.0,
+            Self::OutOfLayout => 205.0,
+            Self::Renamed => 190.0,
+            Self::NotListed => 160.0,
+            _ => 65.0,
         }
     }
 }
@@ -408,9 +431,6 @@ pub struct ReposPage {
     repositories: RepositoryList,
     /// Problems' selection, by clone ID.
     problems_selection: Selection,
-    /// A link chose a clone to show in All Repositories: if the view's own filters hide it, they
-    /// are cleared.
-    reveal: bool,
     /// On the right of each list but Tags and Import, for acting on the selection.
     panel: SelectionPanel,
     /// `Some((done, total))` while a scan runs.
@@ -418,6 +438,7 @@ pub struct ReposPage {
     result: Option<Result<ScanResult, String>>,
     action_error: Option<String>,
     notice: Option<String>,
+    layout_move_pending: bool,
     /// `Some(latest progress message)` while a sync runs.
     syncing: Option<String>,
     catalog: Option<Catalog>,
@@ -427,7 +448,6 @@ pub struct ReposPage {
     forks: ForksState,
     /// IDs of ignored repos, to tell which clones are of one.
     ignored_repos: HashSet<i64>,
-    upstream_name: String,
     import: ImportPage,
     /// The Tags view: the rules, their search and the rule editor.
     tags: TagsPage,
@@ -449,19 +469,18 @@ impl ReposPage {
             languages: Vec::new(),
             repositories: RepositoryList::new(),
             problems_selection: Selection::new(),
-            reveal: false,
             panel: SelectionPanel::new(),
             scanning: None,
             result: None,
             action_error: None,
             notice: None,
+            layout_move_pending: false,
             syncing: None,
             catalog: None,
             ignored: RepositoryList::new(),
             cloning: HashSet::new(),
             forks: ForksState::new(),
             ignored_repos: HashSet::new(),
-            upstream_name: "upstream".to_owned(),
             import: ImportPage::new(),
             tags: TagsPage::new(),
         }
@@ -530,6 +549,14 @@ impl ReposPage {
         self.import.url_finished(result);
     }
 
+    pub fn layout_moves_finished(&mut self, result: Result<String, String>) {
+        self.layout_move_pending = false;
+        match result {
+            Ok(message) => self.notice(message),
+            Err(message) => self.action_failed(message),
+        }
+    }
+
     /// A folder was picked for Import: show it there (the app starts the search).
     pub fn import_folder_picked(&mut self, path: &std::path::Path) {
         self.import.set_folder(path);
@@ -581,7 +608,6 @@ impl ReposPage {
 
     pub fn show(&mut self, ui: &mut egui::Ui, cx: ReposContext<'_>) -> Option<ReposAction> {
         let mut action = None;
-        self.upstream_name = cx.upstream_name.to_owned();
         // Taken out so the views can borrow them while changing the page's own state.
         let result = self.result.take();
         let catalog = self.catalog.take();
@@ -662,7 +688,7 @@ impl ReposPage {
                     }
                 }
                 Some(Ok(scan)) => {
-                    self.problems_view(ui, (scan, summaries), &panel_cx, &mut action);
+                    self.problems_view(ui, (scan, summaries), &cx, &panel_cx, &mut action);
                 }
             },
         }
@@ -688,6 +714,7 @@ impl ReposPage {
                     plural(moves.len() as u32, "repo", "repos")
                 ));
             }
+            Some(ReposAction::MoveIntoPlace(_)) => self.layout_move_pending = true,
             _ => {}
         }
         if let Some(ReposAction::Clone(ids)) = &action {
@@ -702,9 +729,12 @@ impl ReposPage {
 
     /// Errors and notices.
     fn messages(&mut self, ui: &mut egui::Ui, action: &mut Option<ReposAction>) {
+        if self.layout_move_pending {
+            ui.weak("Moving repositories into place…");
+        }
         if let Some(error) = &self.action_error {
             let mut dismiss = false;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.colored_label(ui.visuals().error_fg_color, error);
                 dismiss = ui.small_button("Dismiss").clicked();
             });
@@ -1259,19 +1289,6 @@ impl ReposPage {
         let ignored = self.view == View::Ignored;
         let show_local = self.show_local && !ignored;
         let matcher = self.filter.matcher(!ignored);
-        let mut tag_query = tag_query;
-        if show_local
-            && std::mem::take(&mut self.reveal)
-            && let Some(RowId::Clone(id)) = self.repositories.selection.single()
-            && let Some(clone) = clones.iter().find(|c| c.id == id)
-            && !self.matches_clone(clone, cx.tags, tag_query)
-        {
-            // Problems already applied the shared search, language and hide filters.
-            self.show = Show::All;
-            self.branch.clear();
-            self.tag_filter.clear();
-            tag_query = None;
-        }
 
         let mut rows = Vec::new();
         if show_local {
@@ -1463,21 +1480,13 @@ impl ReposPage {
         } else {
             Targets::mixed(clone_ids, repo_ids)
         };
-        if ignored || !repos.is_empty() {
-            extras.buttons = Some(Box::new(|ui, _| {
-                remote_action = remote_actions(ui, &repos, (!ignored).then_some(&self.cloning));
-            }));
-        }
         if !ignored
             && selection.len() == 1
             && let Some(single) = single
         {
             match single {
                 RepositoryRow::Clone(clone) => {
-                    extras.tags = Some(Box::new(|ui, action| {
-                        clone_tags(ui, clone.id, cx.tags, cx.rules, action);
-                    }));
-                    extras.details = Some(Box::new(|ui, action| details(ui, clone, action)));
+                    extras = clone_panel_extras(clone, cx);
                 }
                 RepositoryRow::Remote(repo) => {
                     extras.tags = Some(Box::new(|ui, _| {
@@ -1488,6 +1497,11 @@ impl ReposPage {
                     extras.details = Some(Box::new(|ui, _| remote_details(ui, repo)));
                 }
             }
+        }
+        if ignored || !repos.is_empty() {
+            extras.buttons = Some(Box::new(|ui, _| {
+                remote_action = remote_actions(ui, &repos, (!ignored).then_some(&self.cloning));
+            }));
         }
         self.panel
             .show(ui, (selection, order), &targets, panel_cx, extras, action);
@@ -1614,6 +1628,7 @@ impl ReposPage {
         &mut self,
         ui: &mut egui::Ui,
         (scan, summaries): (&ScanResult, Option<&HashMap<i64, RepoSummary>>),
+        cx: &ReposContext<'_>,
         panel_cx: &PanelContext<'_>,
         action: &mut Option<ReposAction>,
     ) {
@@ -1676,102 +1691,198 @@ impl ReposPage {
             .collect();
         self.panel.update(&mut self.problems_selection, &order);
         let targets = Targets::clones(self.problems_selection.in_order(&order));
+        let extras = self
+            .problems_selection
+            .single()
+            .and_then(|id| scan.clones.iter().find(|clone| clone.id == id))
+            .map_or_else(Extras::default, |clone| clone_panel_extras(clone, cx));
         self.panel.show(
             ui,
             (&self.problems_selection, &order),
             &targets,
             panel_cx,
-            Extras::default(),
+            extras,
             action,
         );
 
         let listed =
             missing.len() + strays.len() + sections.iter().map(|(_, e)| e.len()).sum::<usize>();
         ui.style_mut().interaction.selectable_labels = false;
+        // Keep every table and its scrollbar inside the list pane.
+        ui.shrink_clip_rect(ui.available_rect_before_wrap());
         egui::ScrollArea::vertical()
             .auto_shrink(false)
             .show(ui, |ui| {
                 problem_section(ui, "Missing folders", MISSING_HELP, missing.len(), |ui| {
-                    for gone in missing {
-                        ui.horizontal(|ui| {
-                            ui.label(gone.name.as_deref().unwrap_or(&gone.path));
-                            ui.weak(&gone.path);
-                            ui.weak(format!("· missing since {} UTC", gone.since));
-                            if ui
-                                .small_button("Forget")
-                                .on_hover_text("Removes it from the database, along with its tags")
-                                .clicked()
-                            {
-                                *action = Some(ReposAction::ForgetClone(gone.id));
-                            }
-                        });
-                    }
+                    problem_table(
+                        ui,
+                        &[
+                            ("Repository", 85.0),
+                            ("Folder", 65.0),
+                            ("Missing since (UTC)", 140.0),
+                        ],
+                        65.0,
+                        missing.len(),
+                        egui::Sense::hover(),
+                        |mut row| {
+                            let gone = missing[row.index()];
+                            row.col(|ui| {
+                                ui.label(gone.name.as_deref().unwrap_or("—"));
+                            });
+                            row.col(|ui| {
+                                ui.label(&gone.path);
+                            });
+                            row.col(|ui| {
+                                ui.label(&gone.since);
+                            });
+                            row.col(|ui| {
+                                if ui
+                                    .small_button("Forget")
+                                    .on_hover_text(
+                                        "Removes it from the database, along with its tags",
+                                    )
+                                    .clicked()
+                                {
+                                    *action = Some(ReposAction::ForgetClone(gone.id));
+                                }
+                            });
+                        },
+                    );
                 });
 
-                let mut index = 0;
-                for (kind, entries) in &sections {
-                    let kind = *kind;
+                let mut offset = 0;
+                for (kind, entries) in sections {
                     problem_section(ui, kind.title(), kind.help(), entries.len(), |ui| {
                         if kind == ProblemKind::OutOfLayout
                             && entries.len() > 1
                             && ui
-                                .button(format!("Move all {} into place…", entries.len()))
+                                .add_enabled(
+                                    !self.layout_move_pending,
+                                    egui::Button::new(format!(
+                                        "Move all {} into place",
+                                        entries.len()
+                                    )),
+                                )
                                 .clicked()
                         {
-                            *action = Some(ReposAction::PreviewImport {
-                                folder: None,
-                                paths: entries.iter().map(|(c, _)| c.abs_path.clone()).collect(),
-                            });
+                            *action = Some(ReposAction::MoveIntoPlace(
+                                entries
+                                    .iter()
+                                    .filter_map(|(clone, problem)| {
+                                        if let Problem::OutOfLayout { expected } = problem {
+                                            Some(layout_move(clone, expected))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect(),
+                            ));
                         }
-                        for (clone, problem) in entries {
-                            let selected = self.problems_selection.contains(clone.id);
-                            let mut reveal = false;
-                            let row = selectable_row(ui, selected, |ui| {
-                                ui.label(clone.display_name());
-                                ui.weak(&clone.rel_path);
-                                problem_detail(ui, clone, problem, &self.upstream_name, action);
-                                reveal = ui
-                                    .small_button("Details")
-                                    .on_hover_text("Show the clone in All Repositories")
-                                    .clicked();
-                            });
-                            self.problems_selection.handle(&row, &order, index);
-                            index += 1;
-                            if reveal {
-                                self.repositories
-                                    .selection
-                                    .select_only(RowId::Clone(clone.id));
-                                self.show_local = true;
-                                self.reveal = true;
-                                self.view = View::All;
-                                self.panel.open = true;
-                            }
-                        }
+                        self.clone_problems_table(
+                            ui,
+                            kind,
+                            &entries,
+                            (&order, offset),
+                            cx.upstream_name,
+                            action,
+                        );
                     });
+                    offset += entries.len();
                 }
 
                 problem_section(ui, "Not git repos", STRAYS_HELP, strays.len(), |ui| {
-                    for stray in strays {
-                        ui.horizontal(|ui| {
-                            ui.label(stray);
-                            if ui
-                                .small_button("Look for repos inside")
-                                .on_hover_text("Open it in Import")
-                                .clicked()
-                            {
-                                *action = Some(ReposAction::PreviewImport {
-                                    folder: Some(scan.root.join(stray)),
-                                    paths: Vec::new(),
-                                });
-                            }
-                        });
-                    }
+                    problem_table(
+                        ui,
+                        &[("Folder", 65.0)],
+                        160.0,
+                        strays.len(),
+                        egui::Sense::hover(),
+                        |mut row| {
+                            let stray = strays[row.index()];
+                            row.col(|ui| {
+                                ui.label(stray);
+                            });
+                            row.col(|ui| {
+                                if ui
+                                    .small_button("Look for repos inside")
+                                    .on_hover_text("Open it in Import")
+                                    .clicked()
+                                {
+                                    *action = Some(ReposAction::PreviewImport {
+                                        folder: Some(scan.root.join(stray)),
+                                        paths: Vec::new(),
+                                    });
+                                }
+                            });
+                        },
+                    );
                 });
                 if listed == 0 {
                     ui.add_space(8.0);
                     ui.weak("Nothing matches the filter.");
                 }
             });
+    }
+
+    fn clone_problems_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        kind: ProblemKind,
+        entries: &[(&CloneInfo, &Problem)],
+        (order, offset): (&[i64], usize),
+        upstream_name: &str,
+        action: &mut Option<ReposAction>,
+    ) {
+        let field = kind.field();
+        let mut columns = vec![("Repository", 85.0), ("Folder", 65.0)];
+        columns.extend(field);
+
+        let ctx = ui.ctx().clone();
+        problem_table(
+            ui,
+            &columns,
+            kind.actions_width(),
+            entries.len(),
+            egui::Sense::click(),
+            |mut row| {
+                let (clone, problem) = entries[row.index()];
+                row.set_selected(self.problems_selection.contains(clone.id));
+                row.col(|ui| {
+                    ui.label(clone.display_name());
+                });
+                row.col(|ui| {
+                    ui.label(&clone.rel_path);
+                });
+                if field.is_some() {
+                    row.col(|ui| problem_field(ui, clone, problem));
+                }
+                let mut show_details = false;
+                row.col(|ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        show_details = ui
+                            .small_button("Details")
+                            .on_hover_text("Show clone details in the selection panel")
+                            .clicked();
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add_enabled_ui(
+                                kind != ProblemKind::OutOfLayout || !self.layout_move_pending,
+                                |ui| problem_action(ui, clone, problem, upstream_name, action),
+                            );
+                        });
+                    });
+                });
+                let response = row.response();
+                self.problems_selection
+                    .handle(&response, order, offset + row.index());
+                if show_details {
+                    self.problems_selection.select_only(clone.id);
+                    self.panel.open = true;
+                }
+                if show_details || response.clicked() {
+                    ctx.request_repaint();
+                }
+            },
+        );
     }
 }
 
@@ -2152,6 +2263,17 @@ fn problems_cell(ui: &mut egui::Ui, clone: &CloneInfo) {
     response.on_hover_text(long.join("\n"));
 }
 
+fn clone_panel_extras<'a>(clone: &'a CloneInfo, cx: &ReposContext<'a>) -> Extras<'a> {
+    let (tags, rules) = (cx.tags, cx.rules);
+    Extras {
+        tags: Some(Box::new(move |ui, action| {
+            clone_tags(ui, clone.id, tags, rules, action);
+        })),
+        details: Some(Box::new(|ui, action| details(ui, clone, action))),
+        ..Extras::default()
+    }
+}
+
 /// Tags of the one clone selected: manual ones can be removed, automatic ones excepted. The
 /// panel's Tag field adds more.
 fn clone_tags(
@@ -2360,18 +2482,82 @@ fn problem_section(
     if count == 0 {
         return;
     }
-    egui::CollapsingHeader::new(egui::RichText::new(format!("{title} ({count})")).strong())
-        .id_salt(title)
-        .default_open(true)
-        .show(ui, |ui| {
-            ui.weak(help);
-            ui.add_space(4.0);
-            add_contents(ui);
-        });
-    ui.add_space(6.0);
+    ui.heading(egui::RichText::new(format!("{title} ({count})")).strong());
+    ui.weak(help);
+    ui.add_space(4.0);
+    ui.push_id(title, add_contents);
+    ui.add_space(12.0);
 }
 
-fn problem_detail(
+fn problem_table(
+    ui: &mut egui::Ui,
+    columns: &[(&str, f32)],
+    actions_width: f32,
+    count: usize,
+    sense: egui::Sense,
+    add_row: impl FnMut(TableRow<'_, '_>),
+) {
+    let row_height = ui.spacing().interact_size.y + 2.0;
+    egui::ScrollArea::horizontal()
+        .id_salt("table_scroll")
+        .auto_shrink([false, true])
+        .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Truncate);
+            let mut table = TableBuilder::new(ui)
+                .id_salt("table")
+                .vscroll(false)
+                .striped(true)
+                .sense(sense)
+                .cell_layout(egui::Layout::left_to_right(egui::Align::Center));
+            for &(_, min_width) in columns {
+                table = table.column(Column::remainder().at_least(min_width).clip(true));
+            }
+            table
+                .column(Column::exact(actions_width))
+                .header(row_height, |mut header| {
+                    for &(title, _) in columns {
+                        header.col(|ui| {
+                            ui.strong(title);
+                        });
+                    }
+                    header.col(|ui| {
+                        ui.strong("Actions");
+                    });
+                })
+                .body(|body| body.rows(row_height, count, add_row));
+        });
+}
+
+fn problem_field(ui: &mut egui::Ui, clone: &CloneInfo, problem: &Problem) {
+    match problem {
+        Problem::NoMainRemote => {
+            let names: Vec<_> = clone
+                .remotes
+                .iter()
+                .map(|remote| remote.name.as_str())
+                .collect();
+            ui.label(names.join(", "));
+        }
+        Problem::Renamed { name, .. } | Problem::MissingUpstream { name, .. } => {
+            ui.label(name);
+        }
+        Problem::NotHosted { url } => {
+            ui.label(url);
+        }
+        Problem::OtherHost { host } => {
+            ui.label(host);
+        }
+        Problem::OutOfLayout { expected } => {
+            ui.label(expected);
+        }
+        Problem::GitError { message } => {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+        Problem::NotListed | Problem::NotOnGitHub | Problem::NoRemotes => {}
+    }
+}
+
+fn problem_action(
     ui: &mut egui::Ui,
     clone: &CloneInfo,
     problem: &Problem,
@@ -2389,9 +2575,7 @@ fn problem_detail(
                 *action = Some(ReposAction::AddManual(repo.full_name()));
             }
         }
-        Problem::NotOnGitHub => {}
-        Problem::Renamed { name, url } => {
-            ui.weak(format!("· now {name}"));
+        Problem::Renamed { url, .. } => {
             if let Some(remote) = clone.main_remote()
                 && ui
                     .small_button("Use the new URL")
@@ -2406,8 +2590,7 @@ fn problem_detail(
                 });
             }
         }
-        Problem::MissingUpstream { name, url } => {
-            ui.weak(format!("· parent is {name}"));
+        Problem::MissingUpstream { url, .. } => {
             if ui
                 .small_button(format!("Add remote \"{upstream_name}\""))
                 .on_hover_text(format!("git remote add {upstream_name} {url}"))
@@ -2422,29 +2605,21 @@ fn problem_detail(
             }
         }
         Problem::NoMainRemote => main_remote_picker(ui, clone, action),
-        Problem::NoRemotes => {}
-        Problem::NotHosted { url } => {
-            ui.weak(format!("· {url}"));
-        }
-        Problem::OtherHost { host } => {
-            ui.weak(format!("· {host}"));
-        }
         Problem::OutOfLayout { expected } => {
-            ui.weak(format!("· expected at {expected}"));
-            if ui
-                .small_button("Move into place…")
-                .on_hover_text("Preview the move in Import")
-                .clicked()
-            {
-                *action = Some(ReposAction::PreviewImport {
-                    folder: None,
-                    paths: vec![clone.abs_path.clone()],
-                });
+            if ui.small_button("Move into place").clicked() {
+                *action = Some(ReposAction::MoveIntoPlace(vec![layout_move(
+                    clone, expected,
+                )]));
             }
         }
-        Problem::GitError { message } => {
-            ui.colored_label(ui.visuals().error_fg_color, message);
-        }
+        _ => {}
+    }
+}
+
+fn layout_move(clone: &CloneInfo, expected: &str) -> LayoutMove {
+    LayoutMove {
+        source: clone.abs_path.clone(),
+        expected: expected.to_owned(),
     }
 }
 
@@ -2522,7 +2697,7 @@ mod tests {
     use std::time::Duration;
 
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     use super::*;
     use crate::db::MissingClone;
@@ -3369,8 +3544,9 @@ mod tests {
     }
 
     #[test]
-    fn problems_rows_select_and_link_to_local_clones() {
+    fn problems_rows_select_and_show_details_in_their_own_tab() {
         let mut h = harness(Harness::builder());
+        h.set_size(egui::vec2(1280.0, 800.0));
         h.state_mut().0.branch = "nothing-like-it".into();
         h.state_mut().0.view = View::Problems;
         h.run();
@@ -3396,17 +3572,93 @@ mod tests {
             }]
         );
 
-        // Details shows the clone in Local Clones, even though the branch filter hid it.
+        // Details reopens the panel and selects the clone here, even with an unrelated branch filter.
+        h.get_by_label("Selection (4)").click();
+        h.run();
+        assert!(h.query_by_label("Run command…").is_none());
         h.get_all_by_label("Details").nth(1).unwrap().click();
         h.run();
-        h.run();
-        assert!(h.state().0.view == View::All);
-        assert_eq!(
-            h.state().0.repositories.selection.single(),
-            Some(RowId::Clone(1))
+        assert!(h.state().0.view == View::Problems);
+        assert_eq!(h.state().0.problems_selection.single(), Some(1));
+        assert!(h.state().0.repositories.selection.is_empty());
+        assert_eq!(h.state().0.branch, "nothing-like-it");
+        assert!(
+            h.get_by_label("Remotes").rect().left()
+                > h.get_by_label("Renamed or moved on GitHub (1)")
+                    .rect()
+                    .right()
         );
-        assert!(h.state().0.branch.is_empty());
-        assert!(h.query_by_label("Remotes").is_some());
+        assert!(
+            h.query_by_label("git@github.com:facebook/react.git")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn wide_problem_tables_scroll_inside_the_list_pane() {
+        let mut h = harness(Harness::builder());
+        h.set_size(egui::vec2(700.0, 560.0));
+        let page = &mut h.state_mut().0;
+        page.view = View::Problems;
+        page.problem_show = ProblemShow::Kind(ProblemKind::Renamed);
+        let scan = page.result.as_mut().unwrap().as_mut().unwrap();
+        let mut renamed = clone(
+            1,
+            "w/webext-ublacklist-helper~2",
+            vec![remote(
+                "origin",
+                "git@github.com:hyperupcall-experiments/webext-ublacklist-helper.git",
+            )],
+            Status::default(),
+        );
+        renamed.problems = vec![Problem::Renamed {
+            name: "hyperupcall-projects/webext-ublacklist-helper".into(),
+            url: "git@github.com:hyperupcall-projects/webext-ublacklist-helper.git".into(),
+        }];
+        scan.clones[0] = renamed;
+        h.run();
+
+        let heading = h
+            .get_by_role_and_label(
+                egui::accesskit::Role::Label,
+                "Renamed or moved on GitHub (1)",
+            )
+            .rect();
+        let name = h
+            .get_by_label("hyperupcall-experiments/webext-ublacklist-helper")
+            .rect();
+        let path = h.get_by_label("w/webext-ublacklist-helper~2").rect();
+        let sidebar = h.get_by_label("Run command…").rect().left();
+        let column = h.get_by_label("New repository").rect();
+        let rename = h.get_by_label("Use the new URL").rect();
+        let details = h.get_by_label("Details").rect();
+        assert!(heading.height() > column.height());
+        assert!(name.right() < path.left());
+        assert!(path.right() < column.left());
+        assert!(rename.y_range().contains(name.center().y));
+        assert!(
+            details.right() > sidebar,
+            "the narrow table needs to scroll"
+        );
+
+        h.get_by_label("New repository").hover();
+        scroll_problems(&h, egui::vec2(-400.0, 0.0));
+        h.run();
+        let details = h.get_by_label("Details").rect();
+        let rename = h.get_by_label("Use the new URL").rect();
+        for rect in [rename, details] {
+            assert!(rect.right() < sidebar, "{rect:?} crosses the panel");
+        }
+        assert_eq!(
+            h.get_by_label("Renamed or moved on GitHub (1)").rect(),
+            heading,
+        );
+        h.get_by_label("Use the new URL").click();
+        h.run();
+        assert!(matches!(
+            h.state().1.as_slice(),
+            [ReposAction::SetRemote { .. }]
+        ));
     }
 
     #[test]
@@ -3421,6 +3673,7 @@ mod tests {
     #[test]
     fn problems_view_groups_and_acts() {
         let mut h = harness(Harness::builder());
+        h.set_size(egui::vec2(1280.0, 900.0));
         h.run();
         h.get_by_label("Problems (7)").click();
         h.run();
@@ -3434,6 +3687,15 @@ mod tests {
             "Not git repos (1)",
         ] {
             assert!(h.query_by_label(title).is_some(), "missing section {title}");
+        }
+        for column in [
+            "Missing since (UTC)",
+            "Configured remotes",
+            "New repository",
+            "Parent repository",
+            "Expected folder",
+        ] {
+            h.get_by_label(column);
         }
 
         h.get_by_label("Forget").click();
@@ -4270,27 +4532,37 @@ mod tests {
     }
 
     #[test]
-    fn problems_link_to_import() {
+    fn problems_move_directly_and_still_link_stray_folders_to_import() {
         let mut h = harness(Harness::builder());
+        h.set_size(egui::vec2(1280.0, 780.0));
         h.run();
         h.get_by_label("Problems (7)").click();
         h.run();
-        h.get_by_label("Move into place…").click();
+        h.get_by_label("Move into place").click();
         h.run();
-        assert!(h.state().0.view == View::Import);
-        h.get_by_label("Problems (7)").click();
+        assert!(h.state().0.view == View::Problems);
+        assert!(
+            h.get_by_label("Move into place")
+                .accesskit_node()
+                .is_disabled()
+        );
+        h.state_mut()
+            .0
+            .layout_moves_finished(Ok("Moved 1 repo into place.".into()));
         h.run();
-        h.get_by_label("Look for repos inside").scroll_to_me();
+        assert!(h.query_by_label("Moved 1 repo into place.").is_some());
+        h.get_by_label("Expected folder").hover();
+        scroll_problems(&h, egui::vec2(0.0, -400.0));
         h.run();
         h.get_by_label("Look for repos inside").click();
         h.run();
         assert_eq!(
             h.state().1,
             vec![
-                ReposAction::PreviewImport {
-                    folder: None,
-                    paths: vec!["/home/someone/code/x/serde".into()],
-                },
+                ReposAction::MoveIntoPlace(vec![LayoutMove {
+                    source: "/home/someone/code/x/serde".into(),
+                    expected: "s/serde".into(),
+                }]),
                 ReposAction::PreviewImport {
                     folder: Some("/home/someone/code/p/photos".into()),
                     paths: vec![],
@@ -4298,6 +4570,46 @@ mod tests {
             ]
         );
         assert_eq!(h.state().0.import.folder, "/home/someone/code/p/photos");
+    }
+
+    #[test]
+    fn move_all_runs_directly_for_the_shown_clones() {
+        let mut h = harness(Harness::builder());
+        let page = &mut h.state_mut().0;
+        page.view = View::Problems;
+        page.problem_show = ProblemShow::Kind(ProblemKind::OutOfLayout);
+        let scan = page.result.as_mut().unwrap().as_mut().unwrap();
+        scan.clones.push(clone(
+            6,
+            "x/serde~2",
+            vec![remote("origin", "git@github.com:serde-rs/serde.git")],
+            Status::default(),
+        ));
+        h.run();
+        h.get_by_label("Move all 2 into place").click();
+        h.run();
+        assert!(h.state().0.view == View::Problems);
+        assert_eq!(
+            h.state().1,
+            vec![ReposAction::MoveIntoPlace(
+                ["x/serde", "x/serde~2"]
+                    .map(|source| LayoutMove {
+                        source: PathBuf::from("/home/someone/code").join(source),
+                        expected: "s/serde".into(),
+                    })
+                    .to_vec(),
+            )],
+        );
+    }
+
+    fn scroll_problems(h: &Harness<'_, State>, delta: egui::Vec2) {
+        h.event(egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Unknown,
+            modifiers: egui::Modifiers::NONE,
+        });
     }
 
     #[test]

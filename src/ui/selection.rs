@@ -156,44 +156,6 @@ fn nearest<Id: Eq>(order: &[Id], id: Id, index: usize) -> Option<usize> {
         .min_by_key(|i| i.abs_diff(index))
 }
 
-/// A row outside a table that can be selected by clicking it: the row's own buttons still get
-/// their clicks, and a click anywhere else on the row goes to the returned response.
-pub fn selectable_row(
-    ui: &mut egui::Ui,
-    selected: bool,
-    add_contents: impl FnOnce(&mut egui::Ui),
-) -> egui::Response {
-    // Painted once the row's size is known, but underneath it.
-    let background = ui.painter().add(egui::Shape::Noop);
-    let response = ui
-        .scope_builder(egui::UiBuilder::new().sense(egui::Sense::click()), |ui| {
-            ui.horizontal(|ui| {
-                ui.set_min_width(ui.available_width());
-                if selected {
-                    // Like a selected table row.
-                    let color = ui.visuals().selection.stroke.color;
-                    ui.visuals_mut().override_text_color = Some(color);
-                }
-                add_contents(ui);
-            });
-        })
-        .response;
-    let visuals = ui.visuals();
-    let fill = if selected {
-        Some(visuals.selection.bg_fill)
-    } else if response.contains_pointer() {
-        Some(visuals.widgets.hovered.weak_bg_fill)
-    } else {
-        None
-    };
-    if let Some(fill) = fill {
-        let rect = response.rect.expand2(0.5 * ui.spacing().item_spacing);
-        ui.painter()
-            .set(background, egui::Shape::rect_filled(rect, 2.0, fill));
-    }
-    response
-}
-
 /// What the selected rows stand for.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Targets {

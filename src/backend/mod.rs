@@ -16,7 +16,7 @@ use eframe::egui;
 use tokio::sync::mpsc;
 use tokio::task::{JoinHandle, spawn_blocking};
 
-pub use import::ImportMove;
+pub use import::{ImportMove, LayoutMove};
 pub use open::{LaunchRequest, LauncherInfo};
 pub use repos::SyncReport;
 
@@ -94,6 +94,7 @@ pub enum Command {
     },
     ImportUrl(String),
     Import(Vec<ImportMove>),
+    MoveIntoPlace(Vec<LayoutMove>),
     /// Add a manual tag to clones and to repos. The name is normalized first.
     AddTag {
         clone_ids: Vec<i64>,
@@ -167,6 +168,7 @@ pub enum Event {
     ImportSearching,
     ImportPreview(Result<ImportPreview, String>),
     ImportUrlFinished(Result<String, String>),
+    LayoutMovesFinished(Result<String, String>),
     /// Manual tags, rules and repo facts, after any change.
     Tags(TagStore),
     /// Tagging, or a change to rules, failed.
@@ -292,6 +294,8 @@ struct Shared {
     /// Why the database couldn't be opened, for messages that need it.
     db_error: Option<String>,
     config: Mutex<Config>,
+    /// Keeps scans from observing a direct move before its new path is recorded.
+    layout_scan: tokio::sync::Mutex<()>,
     last_run_id: AtomicU64,
     /// Installed launchers, refreshed when custom ones change.
     launchers: Mutex<Vec<crate::launch::Launcher>>,
@@ -319,6 +323,7 @@ async fn run(
         db,
         db_error,
         config: Mutex::new(config),
+        layout_scan: tokio::sync::Mutex::new(()),
         emitter,
         last_run_id: AtomicU64::new(0),
         launchers: Mutex::new(Vec::new()),
@@ -628,6 +633,16 @@ async fn run(
                     }
                 });
             }
+            Command::MoveIntoPlace(moves) => {
+                let shared = shared.clone();
+                let scan_tx = scan_tx.clone();
+                tokio::spawn(async move {
+                    let result = import::move_into_place(&shared, moves, scan_tx)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    shared.emitter.emit(Event::LayoutMovesFinished(result));
+                });
+            }
             Command::AddTag {
                 clone_ids,
                 repo_ids,
@@ -825,6 +840,7 @@ async fn write_db(
 }
 
 async fn run_scan(shared: &Shared) {
+    let _layout_guard = shared.layout_scan.lock().await;
     let settings = ScanSettings::from_config(&lock(&shared.config));
     shared.emitter.emit(Event::ScanStarted);
     let result = match &shared.db {
@@ -1143,7 +1159,7 @@ mod tests {
     }
 
     /// Imports repos from outside the clone root (renaming origin, repairing a worktree), then
-    /// fixes a misplaced clone inside it, checking the clone keeps its database row.
+    /// directly fixes two misplaced copies of a repo while keeping their database rows.
     #[test]
     fn import_end_to_end() {
         let base = std::env::temp_dir().join(format!(
@@ -1193,7 +1209,11 @@ mod tests {
         );
         repo(
             &root.join("x/serde"),
-            &[("me", "git@github.com:serde-rs/serde.git")],
+            &[("origin", "git@github.com:serde-rs/serde.git")],
+        );
+        repo(
+            &root.join("x/serde~2"),
+            &[("origin", "git@github.com:serde-rs/serde.git")],
         );
 
         let paths = Paths {
@@ -1211,6 +1231,7 @@ mod tests {
             _ => None,
         });
         let serde_id = first.clones[0].id;
+        let second_serde_id = first.clones[1].id;
 
         // Import from outside.
         backend.send(Command::PreviewImport {
@@ -1269,7 +1290,10 @@ mod tests {
             _ => None,
         });
         let in_root: Vec<&str> = scan.clones.iter().map(|c| c.rel_path.as_str()).collect();
-        assert_eq!(in_root, ["n/notes", "r/react", "w/withtree", "x/serde"]);
+        assert_eq!(
+            in_root,
+            ["n/notes", "r/react", "w/withtree", "x/serde", "x/serde~2"]
+        );
         assert!(!old.join("react").exists() && !old.join("notes").exists());
         let react = scan
             .clones
@@ -1280,34 +1304,40 @@ mod tests {
         // The worktree outside still works: it was repaired to point at the new location.
         git(&old.join("withtree-wt"), &["status", "--short"]);
 
-        // Fix the misplaced clone inside the root.
-        backend.send(Command::PreviewImport {
-            folder: None,
-            paths: vec![root.join("x/serde")],
-        });
-        let preview = wait_for(&backend, "the second preview", |event| match event {
-            Event::ImportPreview(result) => Some(result.expect("preview failed")),
+        // Both copies have the same expected path and must leave the existing folder alone.
+        fs::create_dir_all(root.join("s/Serde")).unwrap();
+        fs::write(root.join("s/Serde/keep"), "existing content").unwrap();
+        backend.send(Command::MoveIntoPlace(
+            ["x/serde", "x/serde~2"]
+                .into_iter()
+                .map(|source| LayoutMove {
+                    source: root.join(source),
+                    expected: "s/serde".into(),
+                })
+                .collect(),
+        ));
+        let message = wait_for(&backend, "the direct move", |event| match event {
+            Event::LayoutMovesFinished(result) => Some(result.expect("direct move failed")),
             _ => None,
         });
-        assert_eq!(preview.items[0].destination, "s/serde");
-        backend.send(Command::Import(vec![ImportMove {
-            source: root.join("x/serde"),
-            destination: "s/serde".into(),
-            rename_origin: false,
-        }]));
+        assert_eq!(message, "Moved 2 repos into place.");
         let scan = wait_for(&backend, "the rescan after fixing", |event| match event {
-            Event::Scan(Ok(scan)) if scan.clones.iter().any(|c| c.rel_path == "s/serde") => {
+            Event::Scan(Ok(scan)) if scan.clones.iter().any(|c| c.rel_path == "s/serde~3") => {
                 Some(scan)
             }
             _ => None,
         });
-        let serde = scan
-            .clones
-            .iter()
-            .find(|c| c.rel_path == "s/serde")
-            .unwrap();
-        assert_eq!(serde.id, serde_id, "the moved clone kept its database row");
-        assert!(serde.problems.is_empty());
+        for (rel_path, id) in [("s/serde~2", serde_id), ("s/serde~3", second_serde_id)] {
+            let clone = scan.clones.iter().find(|c| c.rel_path == rel_path).unwrap();
+            assert_eq!(clone.id, id, "the moved clone kept its database row");
+            assert_eq!(clone.remotes[0].name, "origin");
+            assert!(clone.problems.is_empty());
+        }
+        assert!(!root.join("x/serde").exists() && !root.join("x/serde~2").exists());
+        assert_eq!(
+            fs::read_to_string(root.join("s/Serde/keep")).unwrap(),
+            "existing content"
+        );
 
         drop(backend);
         let _ = fs::remove_dir_all(&base);

@@ -385,6 +385,19 @@ impl Db {
         Ok(())
     }
 
+    /// Records completed moves without changing clone IDs, tags or remote choices.
+    pub fn record_clone_moves(&mut self, moves: &[(String, String)]) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        for (old_path, new_path) in moves {
+            tx.execute(
+                "UPDATE clones SET path = ?1 WHERE path = ?2",
+                params![new_path, old_path],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Removes a missing clone's row, along with its tags and rule exceptions.
     /// Refuses rows whose folder is still there.
     pub fn forget_missing_clone(&mut self, clone_id: i64) -> Result<()> {

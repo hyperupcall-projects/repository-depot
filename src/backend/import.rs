@@ -1,6 +1,7 @@
 //! Backend tasks for Import: previewing where repos would go, then moving them.
 
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
@@ -9,7 +10,8 @@ use tokio::task::spawn_blocking;
 
 use super::{Shared, lock, start_run, with_db};
 use crate::git::import::{self, Discovery, ImportPreview, PlanContext};
-use crate::jobs::{RunSpec, Target};
+use crate::jobs::{Run, RunSpec, Target, TargetStatus};
+use crate::layout;
 
 /// Moves one repo. `mv` renames when it can and copies across filesystems; `-n` refuses to
 /// overwrite, and the check afterwards turns a refusal into a failure.
@@ -38,6 +40,13 @@ pub struct ImportMove {
     /// Relative to the clone root.
     pub destination: String,
     pub rename_origin: bool,
+}
+
+/// A misplaced clone and its expected path before accounting for clashes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LayoutMove {
+    pub source: PathBuf,
+    pub expected: String,
 }
 
 fn clone_root(shared: &Shared) -> Result<PathBuf> {
@@ -93,10 +102,128 @@ pub(super) async fn run_import(
     moves: Vec<ImportMove>,
     scan_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
+    let root = clone_root(&shared)?;
+    run_moves(&shared, &root, &moves).await?;
+    let _ = scan_tx.send(());
+    Ok(())
+}
+
+/// Moves scanned clones directly to their expected locations without changing their remotes.
+pub(super) async fn move_into_place(
+    shared: &Shared,
+    requests: Vec<LayoutMove>,
+    scan_tx: mpsc::UnboundedSender<()>,
+) -> Result<String> {
+    let _layout_guard = shared.layout_scan.lock().await;
+    let root = clone_root(shared)?;
+    let paths: HashSet<_> = with_db(shared, |db| db.clone_paths())
+        .await?
+        .into_iter()
+        .collect();
+    let mut taken: HashSet<String> = paths.iter().map(|p| p.to_lowercase()).collect();
+    let mut seen = HashSet::new();
+    let mut moves = Vec::new();
+    let mut problems = Vec::new();
+    for request in requests {
+        if !seen.insert(request.source.clone()) {
+            continue;
+        }
+        let Some(name) = request
+            .expected
+            .split_once('/')
+            .map(|(_, name)| name)
+            .filter(|name| !matches!(*name, "" | "." | "..") && !name.contains('/'))
+        else {
+            problems.push(format!(
+                "Invalid destination for {}.",
+                request.source.display()
+            ));
+            continue;
+        };
+        let Some(source) = request
+            .source
+            .strip_prefix(&root)
+            .ok()
+            .and_then(Path::to_str)
+            .filter(|path| paths.contains(*path))
+        else {
+            problems.push(format!(
+                "{} is no longer a known clone under the current clone root.",
+                request.source.display()
+            ));
+            continue;
+        };
+        if request.source.is_symlink()
+            || !request
+                .source
+                .join(".git")
+                .symlink_metadata()
+                .is_ok_and(|meta| meta.is_dir())
+        {
+            problems.push(format!(
+                "{} is missing or isn't a standalone clone under the current clone root.",
+                request.source.display()
+            ));
+            continue;
+        }
+        if layout::is_in_place(source, name) {
+            continue;
+        }
+        let destination = layout::assign_path(name, |candidate| {
+            taken.contains(&candidate.to_lowercase())
+                || layout::exists_ignoring_case(&root, candidate)
+        });
+        taken.insert(destination.to_lowercase());
+        moves.push(ImportMove {
+            source: request.source,
+            destination,
+            rename_origin: false,
+        });
+    }
+
+    let mut moved = 0;
+    if !moves.is_empty() {
+        let run = run_moves(shared, &root, &moves).await?;
+        let mut completed = Vec::new();
+        for (index, planned) in moves.iter().enumerate() {
+            if matches!(run.status(index), TargetStatus::Exited { code: 0, .. })
+                || (!planned.source.exists()
+                    && root.join(&planned.destination).join(".git").is_dir())
+            {
+                let source = planned
+                    .source
+                    .strip_prefix(&root)?
+                    .to_str()
+                    .expect("validated source");
+                completed.push((source.to_owned(), planned.destination.clone()));
+            }
+        }
+        moved = completed.len();
+        let recorded = with_db(shared, move |db| db.record_clone_moves(&completed)).await;
+        let _ = scan_tx.send(());
+        recorded?;
+        if moved < moves.len() {
+            problems.push(format!(
+                "{} of {} moves did not finish. See the Runner tab for details.",
+                moves.len() - moved,
+                moves.len(),
+            ));
+        }
+    }
+    let message = format!(
+        "Moved {moved} {} into place.",
+        if moved == 1 { "repo" } else { "repos" }
+    );
+    if !problems.is_empty() {
+        bail!("{message} {}", problems.join(" "));
+    }
+    Ok(message)
+}
+
+async fn run_moves(shared: &Shared, root: &Path, moves: &[ImportMove]) -> Result<Arc<Run>> {
     if moves.is_empty() {
         bail!("Nothing selected to move.");
     }
-    let root = clone_root(&shared)?;
     let config = lock(&shared.config).clone();
     let targets: Vec<Target> = moves
         .iter()
@@ -108,7 +235,7 @@ pub(super) async fn run_import(
             };
             Target {
                 name: m.destination.clone(),
-                path: root.clone(),
+                path: root.to_path_buf(),
                 tags: Vec::new(),
                 env: vec![
                     (
@@ -136,8 +263,7 @@ pub(super) async fn run_import(
         line_limit: config.runner.line_limit as usize,
         colors: false,
     };
-    let (_, handle) = start_run(&shared, spec, None);
-    let _ = handle.await;
-    let _ = scan_tx.send(());
-    Ok(())
+    let (run, handle) = start_run(shared, spec, None);
+    handle.await?;
+    Ok(run)
 }
