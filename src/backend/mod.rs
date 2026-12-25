@@ -25,7 +25,7 @@ use crate::db::{Catalog, Db, ForkDecision, HistoryEntry, Snippet, TagStore};
 use crate::git::import::ImportPreview;
 use crate::git::scan::{self, ScanResult, ScanSettings};
 use crate::github::{self, RateLimit, Viewer};
-use crate::jobs::{self, OnChange, Run, RunSpec, Target};
+use crate::jobs::{self, OnChange, Run, RunInput, RunSpec, Target};
 use crate::log;
 use crate::tags::{self, Rule, RuleTarget};
 use crate::token::{self, TokenSource};
@@ -56,6 +56,7 @@ pub enum Command {
         targets: Vec<Target>,
         parallel: usize,
         colors: bool,
+        input: RunInput,
     },
     SaveSnippet {
         name: String,
@@ -464,8 +465,16 @@ async fn run(
                 targets,
                 parallel,
                 colors,
+                input,
             } => {
-                let spec = run_spec(&lock(&shared.config), command, targets, parallel, colors);
+                let spec = run_spec(
+                    &lock(&shared.config),
+                    command,
+                    targets,
+                    parallel,
+                    colors,
+                    input,
+                );
                 let (run, handle) = start_run(&shared, spec, Some(request));
                 let scan_tx = scan_tx.clone();
                 let shared = shared.clone();
@@ -767,6 +776,7 @@ fn run_spec(
     targets: Vec<Target>,
     parallel: usize,
     colors: bool,
+    input: RunInput,
 ) -> RunSpec {
     let shell = config
         .runner
@@ -784,6 +794,7 @@ fn run_spec(
             .then(|| Duration::from_secs(config.runner.timeout_secs)),
         line_limit: config.runner.line_limit as usize,
         colors,
+        input,
     }
 }
 
@@ -1752,6 +1763,7 @@ mod tests {
             targets: targets.clone(),
             parallel: 2,
             colors: false,
+            input: RunInput::Closed,
         });
         let run = wait_for(&backend, "the run to start", |event| match event {
             Event::RunStarted { run, .. } => Some(run),
@@ -1786,6 +1798,7 @@ mod tests {
             targets,
             parallel: 8,
             colors: false,
+            input: RunInput::Closed,
         });
         let slow = wait_for(&backend, "the slow run to start", |event| match event {
             Event::RunStarted { run, .. } => Some(run),

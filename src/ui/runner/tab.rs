@@ -213,6 +213,9 @@ impl RunTab {
     }
 
     pub fn clear_output(&self) {
+        if let Some(terminal) = &self.runs[0].terminal {
+            terminal.clear();
+        }
         for row in &self.rows {
             row.run.clear_output(row.index);
         }
@@ -352,6 +355,11 @@ impl RunTab {
     }
 
     pub fn show(&mut self, ui: &mut egui::Ui) -> Option<TabAction> {
+        let run = &self.runs[0];
+        if let Some(terminal) = &run.terminal {
+            super::terminal::show(ui, self.id, run, terminal);
+            return None;
+        }
         let mut action = None;
         let search = self.compiled_search();
         let regex = search.as_ref().and_then(|r| r.as_ref().ok()).cloned();

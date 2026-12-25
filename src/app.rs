@@ -494,12 +494,14 @@ impl eframe::App for App {
                         targets,
                         parallel,
                         colors,
+                        input,
                     }) => Some(Command::StartRun {
                         request,
                         command,
                         targets,
                         parallel,
                         colors,
+                        input,
                     }),
                     Some(RunnerAction::SaveSnippet { name, command }) => {
                         Some(Command::SaveSnippet { name, command })

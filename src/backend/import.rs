@@ -263,6 +263,7 @@ async fn run_moves(shared: &Shared, root: &Path, moves: &[ImportMove]) -> Result
         timeout: None,
         line_limit: config.runner.line_limit as usize,
         colors: false,
+        input: crate::jobs::RunInput::Closed,
     };
     let (run, handle) = start_run(shared, spec, None);
     handle.await?;

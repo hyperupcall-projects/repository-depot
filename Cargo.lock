@@ -3724,6 +3724,7 @@ dependencies = [
  "egui_kittest",
  "image",
  "keyring",
+ "libloading",
  "nix",
  "nucleo-matcher",
  "regex",

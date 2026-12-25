@@ -87,6 +87,7 @@ fn finished_run(command: &str, targets: Vec<Target>, colors: bool) -> Arc<Run> {
             timeout: None,
             line_limit: 100,
             colors,
+            input: crate::jobs::RunInput::Closed,
         };
         let (run, handle) = jobs::start(7, spec, Arc::new(|| {}));
         handle.await.unwrap();
@@ -160,6 +161,7 @@ fn run_button_uses_the_filtered_clones() {
         targets,
         parallel,
         colors,
+        ..
     } = &h.state().3[0]
     else {
         panic!("expected a run");
@@ -196,6 +198,37 @@ fn working_set_replaces_the_filter_and_fills_tags() {
     h.get_by_label("×").click();
     h.run();
     assert!(h.query_by_label("3 clones").is_some(), "back to all clones");
+}
+
+#[test]
+fn preset_stdin_and_terminal_use_the_same_command_with_different_input() {
+    let (_folders, clones) = fake_clones("input", &["alpha", "beta"]);
+    let mut page = RunnerPage::new();
+    page.command = "cat".into();
+    page.preset_stdin = Some("line\n".into());
+    let mut h = harness(
+        Harness::builder(),
+        (page, clones, Config::default(), Vec::new()),
+    );
+    h.run();
+    h.get_by_label("Run").click();
+    h.run();
+    let RunnerAction::Start { targets, input, .. } = &h.state().3[0] else {
+        panic!("expected a captured run");
+    };
+    assert_eq!(targets.len(), 2);
+    assert_eq!(*input, crate::jobs::RunInput::Preset(Arc::from("line\n")));
+
+    h.state_mut().0.filter = "beta".into();
+    h.run();
+    h.get_by_label("Run in Terminal").click();
+    h.run();
+    let RunnerAction::Start { targets, input, .. } = &h.state().3[1] else {
+        panic!("expected a terminal run");
+    };
+    assert_eq!(targets.len(), 1);
+    assert_eq!(targets[0].name, "beta");
+    assert_eq!(*input, crate::jobs::RunInput::Terminal);
 }
 
 #[test]

@@ -5,6 +5,7 @@
 //! frame and can cancel it directly).
 
 pub mod output;
+pub mod terminal;
 
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
@@ -12,8 +13,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use nix::sys::signal::{Signal, killpg};
-use nix::unistd::Pid;
-use tokio::io::{AsyncRead, AsyncReadExt};
+use nix::unistd::{Pid, tcgetpgrp};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, Command};
 use tokio::sync::Semaphore;
 use tokio::task::{JoinHandle, JoinSet};
@@ -50,6 +51,15 @@ pub struct RunSpec {
     pub line_limit: usize,
     /// Ask tools to keep their colors even though they aren't writing to a terminal.
     pub colors: bool,
+    pub input: RunInput,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum RunInput {
+    #[default]
+    Closed,
+    Preset(Arc<str>),
+    Terminal,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +145,8 @@ pub struct Run {
     pub parallel: usize,
     pub timeout: Option<Duration>,
     pub colors: bool,
+    pub input: RunInput,
+    pub terminal: Option<terminal::Session>,
     pub started: Instant,
     finished: Mutex<Option<Instant>>,
     cancel: CancellationToken,
@@ -221,6 +233,8 @@ pub fn start(id: u64, spec: RunSpec, on_change: OnChange) -> (Arc<Run>, JoinHand
         parallel: spec.parallel.max(1),
         timeout: spec.timeout,
         colors: spec.colors,
+        terminal: (spec.input == RunInput::Terminal).then(terminal::Session::new),
+        input: spec.input,
         started: Instant::now(),
         finished: Mutex::new(None),
         cancel,
@@ -279,13 +293,13 @@ async fn run_target(run: Arc<Run>, index: usize, limit: Arc<Semaphore>, on_chang
     run.slot(index).status = TargetStatus::Running { since };
     on_change();
 
-    let mut child = match spawn(&run.shell, &run.command, &run.targets[index], run.colors) {
-        Ok(child) => child,
+    let (mut child, pty) = match spawn(&run, index) {
+        Ok(process) => process,
         Err(e) => {
             let mut slot = run.slot(index);
             slot.output.push(
                 Stream::Stderr,
-                plain(format!("couldn't start {}: {e}", run.shell)),
+                plain(format!("couldn't start {}: {e:#}", run.shell)),
             );
             slot.status = TargetStatus::FailedToStart;
             drop(slot);
@@ -294,6 +308,18 @@ async fn run_target(run: Arc<Run>, index: usize, limit: Arc<Semaphore>, on_chang
         }
     };
     let pid = child.id();
+    let master = pty.as_ref().map(|pty| pty.master.clone());
+    let pty_io = pty.map(|pty| tokio::spawn(terminal::drive(pty, run.clone(), on_change.clone())));
+    let input_writer = match (&run.input, child.stdin.take()) {
+        (RunInput::Preset(input), Some(mut stdin)) => {
+            let input = input.clone();
+            Some(tokio::spawn(async move {
+                // A command may exit or close its input before consuming the whole preset.
+                let _ = stdin.write_all(input.as_bytes()).await;
+            }))
+        }
+        _ => None,
+    };
     let readers = [
         child.stdout.take().map(|out| {
             tokio::spawn(pump(
@@ -327,10 +353,24 @@ async fn run_target(run: Arc<Run>, index: usize, limit: Arc<Semaphore>, on_chang
         _ = timeout => Err(Stop::TimedOut),
     };
     if ended.is_err() {
+        let foreground = master
+            .as_ref()
+            .and_then(|master| tcgetpgrp(master.get_ref()).ok())
+            .filter(|group| group.as_raw() > 0 && Some(group.as_raw() as u32) != pid);
+        if let Some(group) = foreground {
+            let _ = killpg(group, Signal::SIGTERM);
+        }
         terminate(&mut child, pid).await;
+        if let Some(group) = foreground {
+            let _ = killpg(group, Signal::SIGKILL);
+        }
+    }
+    drop(master);
+    if let Some(writer) = input_writer {
+        writer.abort();
     }
 
-    for reader in readers.into_iter().flatten() {
+    for reader in readers.into_iter().chain([pty_io]).flatten() {
         let abort = reader.abort_handle();
         if tokio::time::timeout(DRAIN_GRACE, reader).await.is_err() {
             abort.abort();
@@ -354,23 +394,44 @@ async fn run_target(run: Arc<Run>, index: usize, limit: Arc<Semaphore>, on_chang
     on_change();
 }
 
-fn spawn(shell: &str, command: &str, target: &Target, colors: bool) -> std::io::Result<Child> {
-    let mut command_builder = Command::new(shell);
-    command_builder
+fn spawn(run: &Run, index: usize) -> anyhow::Result<(Child, Option<terminal::Pty>)> {
+    let target = &run.targets[index];
+    let mut command = Command::new(&run.shell);
+    command
         .arg("-c")
-        .arg(command)
+        .arg(&run.command)
         .current_dir(&target.path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .env("GIT_TERMINAL_PROMPT", "0")
         .env("REPOSITORY_DEPOT_REPO", &target.name)
         .env("REPOSITORY_DEPOT_PATH", &target.path)
         .env("REPOSITORY_DEPOT_TAGS", target.tags.join(","))
         .envs(target.env.iter().map(|(k, v)| (k, v)))
         .kill_on_drop(true);
-    if colors {
-        command_builder.envs([
+    if let Some(session) = &run.terminal {
+        anyhow::ensure!(
+            run.targets.len() == 1,
+            "a terminal run needs exactly one clone"
+        );
+        let pty = session.attach(&mut command)?;
+        return Ok((command.spawn()?, Some(pty)));
+    }
+
+    let stdin = match run.input {
+        RunInput::Preset(_) => Stdio::piped(),
+        _ => Stdio::null(),
+    };
+    command
+        .stdin(stdin)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if !target
+        .env
+        .iter()
+        .any(|(name, _)| name == "GIT_TERMINAL_PROMPT")
+    {
+        command.env("GIT_TERMINAL_PROMPT", "0");
+    }
+    if run.colors {
+        command.envs([
             ("CLICOLOR_FORCE", "1"),
             ("FORCE_COLOR", "1"),
             ("CARGO_TERM_COLOR", "always"),
@@ -383,8 +444,8 @@ fn spawn(shell: &str, command: &str, target: &Target, colors: bool) -> std::io::
     // Its own session (and so its own process group): cancelling reaches everything it
     // started, and nothing can read from the terminal the app was started in. Without a
     // terminal, ssh asks for passphrases through SSH_ASKPASS instead.
-    in_new_session(&mut command_builder);
-    command_builder.spawn()
+    in_new_session(&mut command);
+    Ok((command.spawn()?, None))
 }
 
 /// Makes the process start its own session (and process group), with no controlling terminal.
@@ -523,6 +584,7 @@ mod tests {
             timeout: None,
             line_limit: 1000,
             colors: false,
+            input: RunInput::Closed,
         }
     }
 
@@ -600,6 +662,122 @@ mod tests {
         );
         assert_eq!(Path::new(&out[1]), fs::canonicalize(path).unwrap());
         assert_eq!(out[2], "no newline");
+    }
+
+    #[tokio::test]
+    async fn preset_stdin_is_sent_verbatim_to_every_clone() {
+        let folders = Folders::new("stdin", &["a", "b"]);
+        let mut spec = spec(
+            r#"test ! -t 0 && test "$GIT_TERMINAL_PROMPT" = 0 && cat"#,
+            &folders.targets,
+        );
+        // Larger than a pipe buffer, plus a final line with no newline.
+        spec.input = RunInput::Preset(Arc::from(format!("{}  end", " first\n".repeat(20000))));
+        spec.line_limit = 2;
+        let run = finish(spec).await;
+        for index in 0..2 {
+            assert!(matches!(
+                run.status(index),
+                TargetStatus::Exited { code: 0, .. }
+            ));
+            assert_eq!(
+                lines(&run, index),
+                [
+                    (Stream::Stdout, " first".to_owned()),
+                    (Stream::Stdout, "  end".to_owned())
+                ],
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[ignore = "requires libghostty-vt 1.1 on the runtime library path"]
+    async fn terminal_allows_controlling_tty_input_and_preserves_environment() {
+        let mut folders = Folders::new("terminal", &["my/clone"]);
+        for key in [
+            "GIT_TERMINAL_PROMPT",
+            "FORCE_COLOR",
+            "CLICOLOR_FORCE",
+            "CARGO_TERM_COLOR",
+            "GIT_CONFIG_COUNT",
+        ] {
+            folders.targets[0]
+                .env
+                .push((key.into(), "inherited".into()));
+        }
+        let mut spec = spec(
+            r#"
+                test -t 0 && test -t 1 && test -t 2 || exit 1
+                test "$GIT_TERMINAL_PROMPT/$FORCE_COLOR/$CLICOLOR_FORCE/$CARGO_TERM_COLOR/$GIT_CONFIG_COUNT" = inherited/inherited/inherited/inherited/inherited || exit 2
+                test "$REPOSITORY_DEPOT_REPO" = my/clone || exit 3
+                printf 'answer? ' >/dev/tty
+                IFS= read -r answer </dev/tty || exit 4
+                stty size </dev/tty
+                printf '\nreceived: \033[7m%s\033[0m\n' "$answer"
+            "#,
+            &folders.targets,
+        );
+        spec.input = RunInput::Terminal;
+        spec.colors = true;
+        let (run, handle) = start(1, spec, Arc::new(|| {}));
+        let terminal = run.terminal.as_ref().unwrap();
+        let visible = || {
+            terminal
+                .frame()
+                .map(|frame| {
+                    frame
+                        .rows
+                        .iter()
+                        .map(|row| {
+                            row.iter()
+                                .map(|cell| cell.text.as_str())
+                                .collect::<String>()
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default()
+        };
+        wait_until("terminal prompt", || {
+            visible().contains("answer?") || run.status(0).is_finished()
+        })
+        .await;
+        assert!(
+            visible().contains("answer?"),
+            "status: {:?}, output: {:?}",
+            run.status(0),
+            lines(&run, 0)
+        );
+        terminal.resize(terminal::Size {
+            cols: 62,
+            rows: 17,
+            cell_width: 8,
+            cell_height: 16,
+        });
+        wait_until("terminal resize", || {
+            terminal.frame().is_some_and(|frame| frame.rows.len() == 17)
+        })
+        .await;
+        terminal.text("hello");
+        terminal.key(58, 0, 0, false); // Enter
+        tokio::time::timeout(Duration::from_secs(5), handle)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            run.status(0),
+            TargetStatus::Exited { code: 0, .. }
+        ));
+        assert!(visible().contains("17 62"));
+        assert!(visible().contains("received: hello"));
+        let frame = terminal.frame().unwrap();
+        assert!(
+            frame
+                .rows
+                .iter()
+                .flatten()
+                .any(|cell| cell.text == "h" && cell.bg == Some(frame.fg))
+        );
     }
 
     #[tokio::test]

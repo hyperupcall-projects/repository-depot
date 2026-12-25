@@ -1,6 +1,7 @@
 //! The Runner tab: run a shell command in many clones and work through the output.
 
 mod tab;
+mod terminal;
 mod text;
 
 use std::collections::HashMap;
@@ -11,7 +12,7 @@ use eframe::egui;
 use crate::config::Config;
 use crate::db::{HistoryEntry, Snippet};
 use crate::git::scan::CloneInfo;
-use crate::jobs::{Run, Target};
+use crate::jobs::{Run, RunInput, Target};
 use crate::tags::TagIndex;
 use crate::ui::short_duration;
 use tab::{RunTab, TabAction};
@@ -25,6 +26,7 @@ pub enum RunnerAction {
         targets: Vec<Target>,
         parallel: usize,
         colors: bool,
+        input: RunInput,
     },
     SaveSnippet {
         name: String,
@@ -59,6 +61,7 @@ pub struct RunnerPage {
     /// Overrides the setting for the next run.
     parallel: Option<u32>,
     colors: bool,
+    preset_stdin: Option<String>,
     snippets: Vec<Snippet>,
     history: Vec<HistoryEntry>,
     snippet_name: String,
@@ -79,6 +82,7 @@ impl RunnerPage {
             filter: String::new(),
             parallel: None,
             colors: true,
+            preset_stdin: None,
             snippets: Vec::new(),
             history: Vec::new(),
             snippet_name: String::new(),
@@ -136,6 +140,7 @@ impl RunnerPage {
         targets: Vec<Target>,
         parallel: usize,
         colors: bool,
+        input: RunInput,
     ) -> RunnerAction {
         self.last_request += 1;
         self.pending.insert(self.last_request, destination);
@@ -145,6 +150,7 @@ impl RunnerPage {
             targets,
             parallel,
             colors,
+            input,
         }
     }
 
@@ -164,12 +170,14 @@ impl RunnerPage {
                 let targets = rows.iter().map(|r| tab.rows[*r].target().clone()).collect();
                 let (command, parallel, colors, id) =
                     (tab.command.clone(), tab.parallel, tab.colors, tab.id);
+                let input = tab.runs[0].input.clone();
                 action = Some(self.request(
                     Destination::Replace { tab: id, rows },
                     command,
                     targets,
                     parallel,
                     colors,
+                    input,
                 ));
             }
             Some(TabAction::RunOnSelection(rows)) => {
@@ -187,12 +195,14 @@ impl RunnerPage {
                 };
                 let parallel = self.parallel.unwrap_or(cx.config.runner.parallel) as usize;
                 let colors = self.colors;
+                let input = self.captured_input();
                 action = Some(self.request(
                     Destination::NewTab { breadcrumb },
                     command,
                     targets,
                     parallel,
                     colors,
+                    input,
                 ));
             }
             None => {}
@@ -217,7 +227,7 @@ impl RunnerPage {
             .collect();
 
         let mut action = None;
-        let mut start = false;
+        let mut start = None;
         ui.horizontal(|ui| {
             self.snippets_menu(ui, &mut action);
             self.history_menu(ui);
@@ -226,16 +236,26 @@ impl RunnerPage {
                 egui::TextEdit::singleline(&mut self.command)
                     .font(egui::TextStyle::Monospace)
                     .hint_text("git status --short")
-                    .desired_width(ui.available_width() - 70.0),
+                    .desired_width((ui.available_width() - 155.0).max(80.0)),
             );
             let entered = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
             if ui.add_enabled(can_run, egui::Button::new("Run")).clicked() || (entered && can_run) {
-                start = true;
+                start = Some(self.captured_input());
+            }
+            if ui
+                .add_enabled(
+                    can_run && targets.len() == 1,
+                    egui::Button::new("Run in Terminal"),
+                )
+                .on_disabled_hover_text("Enter a command and select exactly one clone")
+                .clicked()
+            {
+                start = Some(RunInput::Terminal);
             }
         });
 
         let mut parallel = self.parallel.unwrap_or(cx.config.runner.parallel);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = ui.label("Run in");
             if let Some((name, _)) = &self.working_set {
                 ui.strong(name);
@@ -282,6 +302,11 @@ impl RunnerPage {
             ui.checkbox(&mut self.colors, "Colors")
                 .on_hover_text("Ask tools to keep their colors (CLICOLOR_FORCE and friends)");
             ui.separator();
+            let mut use_preset = self.preset_stdin.is_some();
+            if ui.checkbox(&mut use_preset, "Preset stdin").changed() {
+                self.preset_stdin = use_preset.then(String::new);
+            }
+            ui.separator();
             let label = ui.label("Save as snippet");
             ui.add(
                 egui::TextEdit::singleline(&mut self.snippet_name)
@@ -301,7 +326,18 @@ impl RunnerPage {
             }
         });
 
-        if start {
+        if let Some(input) = &mut self.preset_stdin {
+            ui.add(
+                egui::TextEdit::multiline(input)
+                    .font(egui::TextStyle::Monospace)
+                    .hint_text("Sent to each clone as typed, then stdin closes")
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            )
+            .on_hover_text("Preset standard input");
+        }
+
+        if let Some(input) = start {
             let targets = targets
                 .iter()
                 .map(|clone| Target {
@@ -319,9 +355,17 @@ impl RunnerPage {
                 targets,
                 parallel as usize,
                 colors,
+                input,
             ));
         }
         action
+    }
+
+    fn captured_input(&self) -> RunInput {
+        match &self.preset_stdin {
+            Some(input) => RunInput::Preset(Arc::from(input.as_str())),
+            None => RunInput::Closed,
+        }
     }
 
     fn snippets_menu(&mut self, ui: &mut egui::Ui, action: &mut Option<RunnerAction>) {
