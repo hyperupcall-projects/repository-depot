@@ -16,6 +16,16 @@ impl RemoteUrl {
         self.host == GITHUB
     }
 
+    pub fn github_owner(&self) -> Option<&str> {
+        (self.is_github()
+            && !self.owner.is_empty()
+            && self
+                .owner
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        .then_some(&self.owner)
+    }
+
     pub fn full_name(&self) -> String {
         format!("{}/{}", self.owner, self.name)
     }
@@ -47,16 +57,12 @@ pub fn parse(url: &str, github_aliases: &[String]) -> Option<RemoteUrl> {
 /// Parses a GitHub repository link or clone URL entered in the Import tab.
 pub fn parse_github_repo_url(url: &str) -> Option<RemoteUrl> {
     let parsed = parse(url.trim().split(['?', '#']).next()?, &[])?;
-    let valid_owner = parsed
-        .owner
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'));
     let valid_name = !matches!(parsed.name.as_str(), "." | "..")
         && parsed
             .name
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
-    (parsed.is_github() && valid_owner && valid_name).then_some(parsed)
+    (parsed.github_owner().is_some() && valid_name).then_some(parsed)
 }
 
 fn split_host_and_path(url: &str) -> Option<(&str, &str)> {

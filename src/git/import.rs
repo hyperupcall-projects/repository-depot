@@ -202,6 +202,7 @@ pub async fn plan(
         let name = repo
             .as_ref()
             .map_or(folder_name.clone(), |r| r.name.clone());
+        let owner = repo.as_ref().and_then(|repo| repo.github_owner());
         if name.is_empty() {
             preview
                 .skipped
@@ -212,7 +213,7 @@ pub async fn plan(
         // Already in the layout?
         if let Ok(rel) = source.strip_prefix(&cx.root) {
             let rel = rel.to_string_lossy().replace('\\', "/");
-            if layout::is_in_place(&rel, &name) {
+            if layout::is_in_place(&rel, &name, owner) {
                 preview.in_place += 1;
                 continue;
             }
@@ -245,10 +246,7 @@ pub async fn plan(
             );
         }
 
-        let destination = layout::assign_path(&name, |candidate| {
-            taken.contains(&candidate.to_lowercase())
-                || layout::exists_ignoring_case(&cx.root, candidate)
-        });
+        let destination = layout::assign_path(&cx.root, &taken, &name, owner);
         taken.insert(destination.to_lowercase());
         let has = |n: &str| remotes.iter().any(|r| r.name == n);
         preview.items.push(ImportItem {
@@ -350,6 +348,10 @@ mod tests {
             &[("me", "git@github.com:serde-rs/serde.git")],
         ); // in place
         repo(
+            &root.join("s/serde+serde-rs"),
+            &[("me", "git@github.com:serde-rs/serde.git")],
+        ); // in place and occupies the qualified name
+        repo(
             &root.join("misplaced"),
             &[("origin", "git@github.com:me/misplaced.git")],
         );
@@ -388,9 +390,12 @@ mod tests {
         found.repos.extend(discover(&root).unwrap().repos);
         let preview = plan(found, Some(old.clone()), &cx).await;
 
-        assert_eq!(preview.in_place, 1, "s/serde is already in place");
+        assert_eq!(
+            preview.in_place, 2,
+            "both serde clones are already in place"
+        );
         let item = |name: &str| preview.items.iter().find(|i| i.name == name).unwrap();
-        assert_eq!(item("facebook/react").destination, "r/react~2");
+        assert_eq!(item("facebook/react").destination, "r/react+facebook");
         assert!(item("facebook/react").can_rename_origin);
         assert_eq!(item("me/misplaced").destination, "m/misplaced");
         assert_eq!(item("notes").destination, "n/notes");
@@ -399,8 +404,7 @@ mod tests {
         assert_eq!(item("group/lab").notes, ["On gitlab.com"]);
         assert_eq!(item("Two").destination, "t/Two");
         assert!(item("Two").notes[0].starts_with("Several remotes"));
-        // A second clone of serde: placed at ~2, with a note about the first.
-        assert_eq!(item("serde-rs/serde").destination, "s/serde~2");
+        assert_eq!(item("serde-rs/serde").destination, "s/serde+serde-rs~2");
         assert_eq!(
             item("serde-rs/serde").notes,
             ["You already have a clone of it at s/serde"]

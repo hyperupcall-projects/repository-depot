@@ -150,6 +150,7 @@ pub(super) async fn clone_repos(
     repo_ids: Vec<i64>,
     scan_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
+    let _layout_guard = shared.layout_scan.lock().await;
     let config = lock(&shared.config).clone();
     let root = config
         .clone_root
@@ -178,10 +179,8 @@ pub(super) async fn clone_repos(
     let mut targets = Vec::new();
     let mut destinations = Vec::new();
     for item in &items {
-        let rel = layout::assign_path(&item.name, |candidate| {
-            taken.contains(&candidate.to_lowercase())
-                || layout::exists_ignoring_case(&root, candidate)
-        });
+        let owner = item.full_name.split_once('/').map(|(owner, _)| owner);
+        let rel = layout::assign_path(&root, &taken, &item.name, owner);
         taken.insert(rel.to_lowercase());
         let env = [
             ("REPOSITORY_DEPOT_URL", item.ssh_url.clone()),

@@ -242,13 +242,14 @@ enum ProblemKind {
     NotHosted,
     OtherHost,
     OutOfLayout,
+    UnqualifiedFolder,
     NotOnGitHub,
     NotListed,
     GitError,
 }
 
 impl ProblemKind {
-    const ALL: [ProblemKind; 10] = [
+    const ALL: [ProblemKind; 11] = [
         ProblemKind::NoMainRemote,
         ProblemKind::Renamed,
         ProblemKind::MissingUpstream,
@@ -256,6 +257,7 @@ impl ProblemKind {
         ProblemKind::NotOnGitHub,
         ProblemKind::NotListed,
         ProblemKind::NoRemotes,
+        ProblemKind::UnqualifiedFolder,
         ProblemKind::NotHosted,
         ProblemKind::OtherHost,
         ProblemKind::GitError,
@@ -268,6 +270,7 @@ impl ProblemKind {
             Problem::NotHosted { .. } => ProblemKind::NotHosted,
             Problem::OtherHost { .. } => ProblemKind::OtherHost,
             Problem::OutOfLayout { .. } => ProblemKind::OutOfLayout,
+            Problem::UnqualifiedFolder { .. } => ProblemKind::UnqualifiedFolder,
             Problem::GitError { .. } => ProblemKind::GitError,
             Problem::NotListed => ProblemKind::NotListed,
             Problem::NotOnGitHub => ProblemKind::NotOnGitHub,
@@ -285,6 +288,7 @@ impl ProblemKind {
             ProblemKind::NotHosted => "Main remote isn't a hosted repo",
             ProblemKind::OtherHost => "On another host",
             ProblemKind::OutOfLayout => "Outside the layout",
+            ProblemKind::UnqualifiedFolder => "Shared repository names",
             ProblemKind::NotOnGitHub => "Gone from GitHub",
             ProblemKind::NotListed => "Not in any source",
             ProblemKind::GitError => "git couldn't read these",
@@ -324,7 +328,10 @@ impl ProblemKind {
                 "The main remote isn't on GitHub. These still count as clones and can be tagged."
             }
             ProblemKind::OutOfLayout => {
-                "Move these clones to <letter>/<repo name>. If a folder is taken, a numbered suffix is added."
+                "Move these clones into the layout. GitHub name clashes use +owner, followed by a number if needed."
+            }
+            ProblemKind::UnqualifiedFolder => {
+                "Add the GitHub owner to these folder names to distinguish same-named checkouts."
             }
             ProblemKind::GitError => "git failed when reading these folders.",
         }
@@ -336,6 +343,7 @@ impl ProblemKind {
             Self::Renamed => ("New repository", 105.0),
             Self::MissingUpstream => ("Parent repository", 115.0),
             Self::OutOfLayout => ("Expected folder", 110.0),
+            Self::UnqualifiedFolder => ("Suggested folder", 110.0),
             Self::NotHosted => ("Remote URL", 85.0),
             Self::OtherHost => ("Host", 65.0),
             Self::GitError => ("Git error", 115.0),
@@ -348,6 +356,7 @@ impl ProblemKind {
             Self::NoMainRemote => 255.0,
             Self::MissingUpstream => 240.0,
             Self::OutOfLayout => 205.0,
+            Self::UnqualifiedFolder => 160.0,
             Self::Renamed => 190.0,
             Self::NotListed => 160.0,
             _ => 65.0,
@@ -1865,7 +1874,10 @@ impl ReposPage {
                             .clicked();
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                             ui.add_enabled_ui(
-                                kind != ProblemKind::OutOfLayout || !self.layout_move_pending,
+                                !matches!(
+                                    kind,
+                                    ProblemKind::OutOfLayout | ProblemKind::UnqualifiedFolder
+                                ) || !self.layout_move_pending,
                                 |ui| problem_action(ui, clone, problem, upstream_name, action),
                             );
                         });
@@ -2547,7 +2559,7 @@ fn problem_field(ui: &mut egui::Ui, clone: &CloneInfo, problem: &Problem) {
         Problem::OtherHost { host } => {
             ui.label(host);
         }
-        Problem::OutOfLayout { expected } => {
+        Problem::OutOfLayout { expected } | Problem::UnqualifiedFolder { expected } => {
             ui.label(expected);
         }
         Problem::GitError { message } => {
@@ -2612,6 +2624,15 @@ fn problem_action(
                 )]));
             }
         }
+        Problem::UnqualifiedFolder { expected } => {
+            if ui.small_button("Rename folder").clicked() {
+                *action = Some(ReposAction::MoveIntoPlace(vec![LayoutMove {
+                    source: clone.abs_path.clone(),
+                    expected: expected.clone(),
+                    owner: None,
+                }]));
+            }
+        }
         _ => {}
     }
 }
@@ -2620,6 +2641,10 @@ fn layout_move(clone: &CloneInfo, expected: &str) -> LayoutMove {
     LayoutMove {
         source: clone.abs_path.clone(),
         expected: expected.to_owned(),
+        owner: clone
+            .repo()
+            .and_then(|repo| repo.github_owner())
+            .map(str::to_owned),
     }
 }
 
@@ -2630,6 +2655,7 @@ fn short_problem(problem: &Problem) -> String {
         Problem::NotHosted { .. } => "not hosted".to_owned(),
         Problem::OtherHost { host } => format!("on {host}"),
         Problem::OutOfLayout { .. } => "outside layout".to_owned(),
+        Problem::UnqualifiedFolder { .. } => "shared repo name".to_owned(),
         Problem::GitError { .. } => "git error".to_owned(),
         Problem::NotListed => "not listed".to_owned(),
         Problem::NotOnGitHub => "gone from GitHub".to_owned(),
@@ -2646,6 +2672,11 @@ fn describe_problem(problem: &Problem) -> String {
         Problem::OtherHost { host } => format!("Main remote is on {host}, not GitHub"),
         Problem::OutOfLayout { expected } => {
             format!("Not where the layout puts it (expected at {expected})")
+        }
+        Problem::UnqualifiedFolder { expected } => {
+            format!(
+                "Shares a repository name with another checkout. Suggested folder is {expected}."
+            )
         }
         Problem::GitError { message } => format!("git couldn't read it: {message}"),
         Problem::NotListed => {
@@ -4562,6 +4593,7 @@ mod tests {
                 ReposAction::MoveIntoPlace(vec![LayoutMove {
                     source: "/home/someone/code/x/serde".into(),
                     expected: "s/serde".into(),
+                    owner: Some("serde-rs".into()),
                 }]),
                 ReposAction::PreviewImport {
                     folder: Some("/home/someone/code/p/photos".into()),
@@ -4570,6 +4602,29 @@ mod tests {
             ]
         );
         assert_eq!(h.state().0.import.folder, "/home/someone/code/p/photos");
+    }
+
+    #[test]
+    fn problems_can_rename_the_unqualified_checkout() {
+        let mut h = harness(Harness::builder());
+        let page = &mut h.state_mut().0;
+        page.view = View::Problems;
+        page.problem_show = ProblemShow::Kind(ProblemKind::UnqualifiedFolder);
+        let scan = page.result.as_mut().unwrap().as_mut().unwrap();
+        scan.clones[0].problems.push(Problem::UnqualifiedFolder {
+            expected: "r/react+facebook".into(),
+        });
+        h.run();
+        h.get_by_label("Rename folder").click();
+        h.run();
+        assert_eq!(
+            h.state().1,
+            vec![ReposAction::MoveIntoPlace(vec![LayoutMove {
+                source: "/home/someone/code/r/react".into(),
+                expected: "r/react+facebook".into(),
+                owner: None,
+            }])]
+        );
     }
 
     #[test]
@@ -4596,6 +4651,7 @@ mod tests {
                     .map(|source| LayoutMove {
                         source: PathBuf::from("/home/someone/code").join(source),
                         expected: "s/serde".into(),
+                        owner: Some("serde-rs".into()),
                     })
                     .to_vec(),
             )],

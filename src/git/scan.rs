@@ -78,6 +78,10 @@ pub enum Problem {
     OutOfLayout {
         expected: String,
     },
+    /// A same-named GitHub checkout exists and this folder lacks its owner suffix.
+    UnqualifiedFolder {
+        expected: String,
+    },
     GitError {
         message: String,
     },
@@ -222,10 +226,11 @@ pub fn find_problems(
     let folder = rel_path.rsplit('/').next().unwrap_or(rel_path);
     let (base, _) = layout::split_suffix(folder);
     let name = repo.map_or(base, |r| r.name.as_str());
+    let owner = repo.and_then(RemoteUrl::github_owner);
     let in_place = match location {
         Location::Root => false,
         Location::Letter(letter) => {
-            letter == layout::letter_for(name) && base.eq_ignore_ascii_case(name)
+            letter == layout::letter_for(name) && layout::matches_name(folder, name, owner)
         }
     };
     if !in_place {
@@ -234,6 +239,28 @@ pub fn find_problems(
         });
     }
     problems
+}
+
+fn flag_unqualified_folders(clones: &mut [CloneInfo]) {
+    let mut counts = HashMap::new();
+    for repo in clones
+        .iter()
+        .filter_map(CloneInfo::repo)
+        .filter(|repo| repo.is_github())
+    {
+        *counts.entry(repo.name.to_ascii_lowercase()).or_insert(0) += 1;
+    }
+    for clone in clones {
+        if let Some(repo) = clone.repo()
+            && let Some(owner) = repo.github_owner()
+            && counts[&repo.name.to_ascii_lowercase()] > 1
+            && layout::is_in_place(&clone.rel_path, &repo.name, None)
+        {
+            clone.problems.push(Problem::UnqualifiedFolder {
+                expected: format!("{}+{owner}", layout::expected_path(&repo.name)),
+            });
+        }
+    }
 }
 
 /// Problems only a sync can reveal, for a clone whose main remote is `state`'s repo.
@@ -343,6 +370,7 @@ pub async fn scan(
             }
         })
         .collect();
+    flag_unqualified_folders(&mut clones);
 
     let (clones_back, applied) = spawn_blocking(move || {
         let scanned: Vec<db::ScannedClone<'_>> = clones

@@ -1,4 +1,7 @@
-//! The clone root's folder layout: `<letter>/<repo name>`, with `~2`, `~3`, … added on clashes.
+//! The clone root's folder layout, with GitHub owners and numbered suffixes for clashes.
+
+use std::collections::HashSet;
+use std::path::Path;
 
 /// The letter folder for a repo name: its first character lowercased, or `_` when that
 /// isn't an ASCII letter or digit (`.github` → `_`).
@@ -29,41 +32,74 @@ pub fn expected_path(name: &str) -> String {
     format!("{}/{}", letter_for(name), name)
 }
 
-/// Whether a clone at `rel` (relative to the clone root) is where the layout puts `name`:
-/// `<letter>/<name>`, optionally with a `~N` suffix, ignoring case in the name.
-pub fn is_in_place(rel: &str, name: &str) -> bool {
+/// Whether a folder uses the repo name or its owner-qualified form, with an optional `~N`.
+pub fn matches_name(folder: &str, name: &str, owner: Option<&str>) -> bool {
+    let (base, _) = split_suffix(folder);
+    base.eq_ignore_ascii_case(name)
+        || owner.is_some_and(|owner| {
+            base.split_once('+').is_some_and(|(repo, suffix)| {
+                repo.eq_ignore_ascii_case(name) && suffix.eq_ignore_ascii_case(owner)
+            })
+        })
+}
+
+/// Whether a relative path uses the right letter folder and repo name.
+pub fn is_in_place(rel: &str, name: &str, owner: Option<&str>) -> bool {
     let Some((letter, folder)) = rel.split_once('/') else {
         return false;
     };
-    let (base, _) = split_suffix(folder);
     !folder.contains('/')
         && letter == letter_for(name).to_string()
-        && base.eq_ignore_ascii_case(name)
+        && matches_name(folder, name, owner)
 }
 
-/// Picks the folder for a new clone: `r/react`, or `r/react~2`, `r/react~3`, … when taken.
-/// `taken` is asked with candidate paths and should compare without regard to case.
-pub fn assign_path(name: &str, mut taken: impl FnMut(&str) -> bool) -> String {
+/// Picks a free folder, accounting for on-disk entries and lowercase reserved paths.
+/// GitHub collisions use `<name>+<owner>` before adding a numbered suffix.
+pub fn assign_path(
+    root: &Path,
+    taken: &HashSet<String>,
+    name: &str,
+    owner: Option<&str>,
+) -> String {
     let letter = letter_for(name);
-    let first = format!("{letter}/{name}");
-    if !taken(&first) {
-        return first;
-    }
-    (2..)
-        .map(|n| format!("{letter}/{name}~{n}"))
-        .find(|candidate| !taken(candidate))
-        .expect("some suffix is free")
-}
-
-/// Whether `<root>/<rel>` exists, ignoring case in the last component.
-pub fn exists_ignoring_case(root: &std::path::Path, rel: &str) -> bool {
-    let (dir, name) = rel.rsplit_once('/').unwrap_or(("", rel));
-    let Ok(entries) = std::fs::read_dir(root.join(dir)) else {
-        return false;
-    };
-    entries
+    let prefix = format!("{letter}/");
+    let on_disk: HashSet<_> = std::fs::read_dir(root.join(letter.to_string()))
+        .into_iter()
         .flatten()
-        .any(|e| e.file_name().to_string_lossy().eq_ignore_ascii_case(name))
+        .filter_map(Result::ok)
+        .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+        .collect();
+    let is_taken = |folder: &str| {
+        let lower = folder.to_lowercase();
+        on_disk.contains(&lower) || taken.contains(&format!("{prefix}{lower}"))
+    };
+    let base = if let Some(owner) = owner {
+        let has_same_name = |folder: &str| {
+            let (base, _) = split_suffix(folder);
+            let repo = base.split_once('+').map_or(base, |(repo, _)| repo);
+            repo.eq_ignore_ascii_case(name)
+        };
+        // Keep using owner-qualified names even after the first clone has been renamed.
+        if is_taken(name)
+            || on_disk.iter().any(|folder| has_same_name(folder))
+            || taken
+                .iter()
+                .any(|path| path.strip_prefix(&prefix).is_some_and(has_same_name))
+        {
+            format!("{name}+{owner}")
+        } else {
+            name.to_owned()
+        }
+    } else {
+        name.to_owned()
+    };
+    if !is_taken(&base) {
+        return format!("{prefix}{base}");
+    }
+    let suffix = (2..)
+        .find(|n| !is_taken(&format!("{base}~{n}")))
+        .expect("some suffix is free");
+    format!("{prefix}{base}~{suffix}")
 }
 
 /// Whether a folder directly under the clone root is a letter folder (one ASCII letter, digit or `_`).
@@ -109,31 +145,50 @@ mod tests {
 
     #[test]
     fn in_place() {
-        assert!(is_in_place("r/react", "react"));
-        assert!(is_in_place("r/react~2", "react"));
-        assert!(is_in_place("r/React", "react"));
-        assert!(is_in_place("_/.github", ".github"));
-        assert!(!is_in_place("react", "react"));
-        assert!(!is_in_place("R/react", "react"));
-        assert!(!is_in_place("x/react", "react"));
-        assert!(!is_in_place("r/react-old", "react"));
-        assert!(!is_in_place("r/sub/react", "react"));
+        assert!(is_in_place("r/react", "react", None));
+        assert!(is_in_place("r/react~2", "react", Some("meta")));
+        assert!(is_in_place("r/React", "react", None));
+        assert!(is_in_place("_/.github", ".github", None));
+        assert!(is_in_place(
+            "_/.github+HYPERUPCALL~2",
+            ".github",
+            Some("hyperupcall")
+        ));
+        assert!(!is_in_place(
+            "_/.github+other",
+            ".github",
+            Some("hyperupcall")
+        ));
+        assert!(!is_in_place("react", "react", None));
+        assert!(!is_in_place("R/react", "react", None));
+        assert!(!is_in_place("x/react", "react", None));
+        assert!(!is_in_place("r/react-old", "react", None));
+        assert!(!is_in_place("r/sub/react", "react", None));
     }
 
     #[test]
     fn path_assignment() {
-        let taken = |list: &'static [&'static str]| {
-            move |candidate: &str| list.iter().any(|t| t.eq_ignore_ascii_case(candidate))
+        let path = |name, owner, paths: &[&str]| {
+            let taken = paths.iter().map(|path| path.to_string()).collect();
+            assign_path(Path::new(""), &taken, name, owner)
         };
-        assert_eq!(assign_path("react", taken(&[])), "r/react");
-        assert_eq!(assign_path("React", taken(&["r/react"])), "r/React~2");
+        assert_eq!(path("react", None, &[]), "r/react");
+        assert_eq!(path("React", None, &["r/react"]), "r/React~2");
         assert_eq!(
-            assign_path("react", taken(&["r/react", "r/react~2", "r/react~3"])),
+            path("react", None, &["r/react", "r/react~2", "r/react~3"]),
             "r/react~4"
         );
         // A real repo called react2 can't collide with a suffix.
-        assert_eq!(assign_path("react2", taken(&["r/react"])), "r/react2");
-        assert_eq!(assign_path(".github", taken(&[])), "_/.github");
+        assert_eq!(path("react2", Some("meta"), &["r/react"]), "r/react2");
+        assert_eq!(path(".github", Some("hyperupcall"), &[]), "_/.github");
+        assert_eq!(
+            path(".github", Some("hyperupcall"), &["_/.github"]),
+            "_/.github+hyperupcall"
+        );
+        assert_eq!(
+            path(".github", Some("hyperupcall"), &["_/.github+first-owner"]),
+            "_/.github+hyperupcall"
+        );
     }
 
     #[test]
@@ -141,10 +196,12 @@ mod tests {
         let root =
             std::env::temp_dir().join(format!("repository-depot-layout-{}", std::process::id()));
         std::fs::create_dir_all(root.join("r/React")).unwrap();
-        assert!(exists_ignoring_case(&root, "r/react"));
-        assert!(exists_ignoring_case(&root, "r/REACT"));
-        assert!(!exists_ignoring_case(&root, "r/react~2"));
-        assert!(!exists_ignoring_case(&root, "x/react"));
+        std::fs::write(root.join("r/React+Meta"), "occupied").unwrap();
+        let path = |name, owner| assign_path(&root, &HashSet::new(), name, owner);
+        assert_eq!(path("react", Some("meta")), "r/react+meta~2");
+        assert_eq!(path("React", Some("someone")), "r/React+someone");
+        assert_eq!(path("react", None), "r/react~2");
+        assert_eq!(path("reacts", Some("meta")), "r/reacts");
         std::fs::remove_dir_all(&root).unwrap();
     }
 

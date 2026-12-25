@@ -42,11 +42,13 @@ pub struct ImportMove {
     pub rename_origin: bool,
 }
 
-/// A misplaced clone and its expected path before accounting for clashes.
+/// A clone and its expected path before accounting for clashes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LayoutMove {
     pub source: PathBuf,
     pub expected: String,
+    /// The GitHub owner to use on a clash, when `expected` is unqualified.
+    pub owner: Option<String>,
 }
 
 fn clone_root(shared: &Shared) -> Result<PathBuf> {
@@ -102,6 +104,7 @@ pub(super) async fn run_import(
     moves: Vec<ImportMove>,
     scan_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
+    let _layout_guard = shared.layout_scan.lock().await;
     let root = clone_root(&shared)?;
     run_moves(&shared, &root, &moves).await?;
     let _ = scan_tx.send(());
@@ -166,13 +169,11 @@ pub(super) async fn move_into_place(
             ));
             continue;
         }
-        if layout::is_in_place(source, name) {
+        let owner = request.owner.as_deref();
+        if layout::is_in_place(source, name, owner) {
             continue;
         }
-        let destination = layout::assign_path(name, |candidate| {
-            taken.contains(&candidate.to_lowercase())
-                || layout::exists_ignoring_case(&root, candidate)
-        });
+        let destination = layout::assign_path(&root, &taken, name, owner);
         taken.insert(destination.to_lowercase());
         moves.push(ImportMove {
             source: request.source,

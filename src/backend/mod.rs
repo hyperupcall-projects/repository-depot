@@ -294,7 +294,7 @@ struct Shared {
     /// Why the database couldn't be opened, for messages that need it.
     db_error: Option<String>,
     config: Mutex<Config>,
-    /// Keeps scans from observing a direct move before its new path is recorded.
+    /// Serializes clone-root changes and keeps scans from observing unfinished operations.
     layout_scan: tokio::sync::Mutex<()>,
     last_run_id: AtomicU64,
     /// Installed launchers, refreshed when custom ones change.
@@ -1011,7 +1011,7 @@ mod tests {
     }
 
     /// Clones three repos through the backend, using local folders in place of GitHub:
-    /// a linked fork (needs `~2` and an upstream remote), a plain repo, and one that fails.
+    /// a linked fork (needs an owner suffix and an upstream remote), a plain repo, and one that fails.
     #[test]
     fn clone_into_the_layout_end_to_end() {
         use std::collections::BTreeSet;
@@ -1132,7 +1132,7 @@ mod tests {
             _ => None,
         });
         let paths: Vec<&str> = scan.clones.iter().map(|c| c.rel_path.as_str()).collect();
-        assert_eq!(paths, ["r/react", "r/react~2", "t/tool"]);
+        assert_eq!(paths, ["r/react", "r/react+me", "t/tool"]);
         assert!(!root.join("b/broken").exists());
         let fork = &scan.clones[1];
         let remotes: Vec<(&str, &str)> = fork
@@ -1156,6 +1156,103 @@ mod tests {
 
         drop(backend);
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_original_checkout_after_importing_a_same_named_repo() {
+        use crate::git::scan::Problem;
+
+        let base = std::env::temp_dir().join(format!(
+            "repository-depot-shared-name-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("code");
+        let original = root.join("_/.github");
+        let imported = base.join("new/.github");
+        for (path, owner) in [(&original, "first-owner"), (&imported, "hyperupcall")] {
+            fs::create_dir_all(path).unwrap();
+            git(path, &["init", "-q"]);
+            git(
+                path,
+                &[
+                    "remote",
+                    "add",
+                    "origin",
+                    &format!("git@github.com:{owner}/.github.git"),
+                ],
+            );
+        }
+        let paths = Paths {
+            config_file: base.join("config.toml"),
+            db_file: base.join("data/repository-depot.db"),
+            workspaces_dir: base.join("data/workspaces"),
+        };
+        let config = Config {
+            clone_root: Some(root.clone()),
+            ..Default::default()
+        };
+        let backend = Backend::start(egui::Context::default(), paths, config);
+        let first = wait_for(&backend, "the original checkout", |event| match event {
+            Event::Scan(Ok(scan)) => Some(scan),
+            _ => None,
+        });
+        let original_id = first.clones[0].id;
+        assert!(first.clones[0].problems.is_empty());
+
+        backend.send(Command::PreviewImport {
+            folder: None,
+            paths: vec![imported.clone()],
+        });
+        let preview = wait_for(&backend, "the import preview", |event| match event {
+            Event::ImportPreview(result) => Some(result.unwrap()),
+            _ => None,
+        });
+        let destination = preview.items[0].destination.clone();
+        assert_eq!(destination, "_/.github+hyperupcall");
+        backend.send(Command::Import(vec![ImportMove {
+            source: imported,
+            destination,
+            rename_origin: false,
+        }]));
+
+        let scan = wait_for(&backend, "the shared name problem", |event| match event {
+            Event::Scan(Ok(scan)) if scan.clones.len() == 2 => Some(scan),
+            _ => None,
+        });
+        assert!(original.is_dir());
+        assert!(scan.clones[1].problems.is_empty());
+        let [Problem::UnqualifiedFolder { expected }] = scan.clones[0].problems.as_slice() else {
+            panic!("unexpected problems: {:?}", scan.clones[0].problems);
+        };
+        assert_eq!(expected, "_/.github+first-owner");
+
+        // A file created after the scan must keep its name and contents.
+        let occupied = root.join("_/.github+FIRST-OWNER");
+        fs::write(&occupied, "keep").unwrap();
+        backend.send(Command::MoveIntoPlace(vec![LayoutMove {
+            source: original.clone(),
+            expected: expected.clone(),
+            owner: None,
+        }]));
+        let scan = wait_for(&backend, "the renamed checkout", |event| match event {
+            Event::Scan(Ok(scan))
+                if scan
+                    .clones
+                    .iter()
+                    .any(|c| c.rel_path == "_/.github+first-owner~2") =>
+            {
+                Some(scan)
+            }
+            _ => None,
+        });
+        assert_eq!(scan.clones[0].id, original_id);
+        assert!(scan.clones.iter().all(|clone| clone.problems.is_empty()));
+        assert!(!original.exists());
+        assert_eq!(fs::read_to_string(occupied).unwrap(), "keep");
+
+        drop(backend);
+        fs::remove_dir_all(&base).unwrap();
     }
 
     /// Imports repos from outside the clone root (renaming origin, repairing a worktree), then
@@ -1313,6 +1410,7 @@ mod tests {
                 .map(|source| LayoutMove {
                     source: root.join(source),
                     expected: "s/serde".into(),
+                    owner: Some("serde-rs".into()),
                 })
                 .collect(),
         ));
@@ -1322,12 +1420,20 @@ mod tests {
         });
         assert_eq!(message, "Moved 2 repos into place.");
         let scan = wait_for(&backend, "the rescan after fixing", |event| match event {
-            Event::Scan(Ok(scan)) if scan.clones.iter().any(|c| c.rel_path == "s/serde~3") => {
+            Event::Scan(Ok(scan))
+                if scan
+                    .clones
+                    .iter()
+                    .any(|c| c.rel_path == "s/serde+serde-rs~2") =>
+            {
                 Some(scan)
             }
             _ => None,
         });
-        for (rel_path, id) in [("s/serde~2", serde_id), ("s/serde~3", second_serde_id)] {
+        for (rel_path, id) in [
+            ("s/serde+serde-rs", serde_id),
+            ("s/serde+serde-rs~2", second_serde_id),
+        ] {
             let clone = scan.clones.iter().find(|c| c.rel_path == rel_path).unwrap();
             assert_eq!(clone.id, id, "the moved clone kept its database row");
             assert_eq!(clone.remotes[0].name, "origin");
