@@ -293,11 +293,11 @@ impl App {
             }
             TagsAction::SetRuleException {
                 rule_id,
-                clone_id,
+                target,
                 excepted,
             } => Command::SetRuleException {
                 rule_id,
-                clone_id,
+                target,
                 excepted,
             },
         };

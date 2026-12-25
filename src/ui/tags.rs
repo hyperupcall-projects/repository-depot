@@ -8,7 +8,7 @@ use eframe::egui;
 use egui_extras::{Column, TableBuilder};
 
 use crate::db::RepoRow;
-use crate::tags::{self, CloneFacts, Rule, RuleField, TagIndex, Tagging};
+use crate::tags::{self, CloneFacts, CompiledRule, Rule, RuleField, RuleTarget, TagIndex, Tagging};
 use crate::ui::{cmp_text, plural, present_first, sort_header, thousands};
 
 #[derive(Debug, PartialEq, Eq)]
@@ -33,7 +33,7 @@ pub enum TagsAction {
     },
     SetRuleException {
         rule_id: i64,
-        clone_id: i64,
+        target: RuleTarget,
         excepted: bool,
     },
 }
@@ -455,81 +455,9 @@ impl TagsPage {
                     ui.colored_label(ui.visuals().warn_fg_color, error);
                 }
                 Ok(compiled) => {
-                    let clone_hits: Vec<_> = cx
-                        .facts
-                        .iter()
-                        .filter_map(|f| {
-                            let tags = compiled.tags_for(f);
-                            (!tags.is_empty()).then_some((f, tags))
-                        })
-                        .collect();
-                    let remote_hits: Vec<_> = cx
-                        .repos
-                        .iter()
-                        .filter_map(|repo| {
-                            let facts = CloneFacts::from_repo(repo);
-                            let tags = compiled.tags_for(&facts);
-                            (!tags.is_empty()).then_some((facts.full_name, tags))
-                        })
-                        .collect();
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label(format!(
-                            "Tags {} of {}",
-                            plural(clone_hits.len(), "clone", "clones"),
-                            cx.facts.len()
-                        ));
-                        ui.separator();
-                        ui.label(format!(
-                            "Tags {} of {}",
-                            plural(remote_hits.len(), "remote repo", "remote repos"),
-                            cx.repos.len()
-                        ));
-                    });
-                    egui::ScrollArea::vertical()
-                        .id_salt("rule_preview")
-                        .max_height(220.0)
-                        .show(ui, |ui| {
-                            for (facts, tags) in clone_hits {
-                                ui.horizontal(|ui| {
-                                    let excepted = rule.exceptions.contains(&facts.id);
-                                    let text = format!("{}: {}", facts.full_name, tags.join(", "));
-                                    if excepted {
-                                        ui.label(egui::RichText::new(text).strikethrough().weak())
-                                            .on_hover_text(
-                                                "Excepted: this rule doesn't apply here",
-                                            );
-                                    } else {
-                                        ui.label(text);
-                                    }
-                                    if rule.id == 0 {
-                                        return;
-                                    }
-                                    let (button, excepted_now) = if excepted {
-                                        ("Remove exception", false)
-                                    } else {
-                                        ("Add exception", true)
-                                    };
-                                    if ui.small_button(button).clicked() {
-                                        if excepted_now {
-                                            rule.exceptions.insert(facts.id);
-                                        } else {
-                                            rule.exceptions.remove(&facts.id);
-                                        }
-                                        *action = Some(TagsAction::SetRuleException {
-                                            rule_id: rule.id,
-                                            clone_id: facts.id,
-                                            excepted: excepted_now,
-                                        });
-                                    }
-                                });
-                            }
-                            for (name, tags) in remote_hits {
-                                ui.horizontal(|ui| {
-                                    ui.label(format!("{name}: {}", tags.join(", ")));
-                                    ui.weak("remote");
-                                });
-                            }
-                        });
+                    // Use the saved exceptions even if the rule's pattern is being edited.
+                    let saved = cx.rules.iter().find(|saved| saved.id == rule.id);
+                    rule_preview(ui, cx, compiled, saved.unwrap_or(rule), action);
                 }
             }
             ui.horizontal(|ui| {
@@ -549,6 +477,103 @@ impl TagsPage {
             self.editor = None;
         }
     }
+}
+
+fn rule_preview(
+    ui: &mut egui::Ui,
+    cx: &TagsContext<'_>,
+    compiled: &CompiledRule,
+    rule: &Rule,
+    action: &mut Option<TagsAction>,
+) {
+    let remote_facts: Vec<_> = cx
+        .repos
+        .iter()
+        .map(|repo| CloneFacts::from_repo(repo))
+        .collect();
+    let mut clone_count = 0;
+    let mut remote_count = 0;
+    let rows: Vec<_> = cx
+        .facts
+        .iter()
+        .map(|facts| (RuleTarget::Clone(facts.id), facts))
+        .chain(
+            remote_facts
+                .iter()
+                .map(|facts| (RuleTarget::Repo(facts.id), facts)),
+        )
+        .filter_map(|(target, facts)| {
+            let tags = compiled.tags_for(facts);
+            let exception = rule.exception_for(target, facts.repo_id);
+            if exception.is_none() {
+                if tags.is_empty() {
+                    return None;
+                }
+                match target {
+                    RuleTarget::Clone(_) => clone_count += 1,
+                    RuleTarget::Repo(_) => remote_count += 1,
+                }
+            }
+            Some((target, facts, tags, exception))
+        })
+        .collect();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(format!(
+            "Tags {} of {}",
+            plural(clone_count, "clone", "clones"),
+            cx.facts.len()
+        ));
+        ui.separator();
+        ui.label(format!(
+            "Tags {} of {}",
+            plural(remote_count, "remote repo", "remote repos"),
+            cx.repos.len()
+        ));
+    });
+    egui::ScrollArea::vertical()
+        .id_salt("rule_preview")
+        .max_height(220.0)
+        .show(ui, |ui| {
+            for (target, facts, tags, exception) in rows {
+                ui.horizontal(|ui| {
+                    let text = if tags.is_empty() {
+                        facts.full_name.clone()
+                    } else {
+                        format!("{}: {}", facts.full_name, tags.join(", "))
+                    };
+                    if exception.is_some() {
+                        ui.label(egui::RichText::new(text).strikethrough().weak())
+                            .on_hover_text("Excepted: this rule doesn't apply here");
+                    } else {
+                        ui.label(text);
+                    }
+                    if matches!(target, RuleTarget::Repo(_)) {
+                        ui.weak("remote");
+                    }
+                    if rule.id == 0 {
+                        return;
+                    }
+                    let button = if exception.is_some() {
+                        "Remove exception"
+                    } else {
+                        "Add exception"
+                    };
+                    let mut response = ui.small_button(button);
+                    if exception.is_some_and(|excepted| excepted != target) {
+                        response = response.on_hover_text(
+                            "Remove the exception for this repository and its clones",
+                        );
+                    }
+                    if response.clicked() {
+                        *action = Some(TagsAction::SetRuleException {
+                            rule_id: rule.id,
+                            target: exception.unwrap_or(target),
+                            excepted: exception.is_none(),
+                        });
+                    }
+                });
+            }
+        });
 }
 
 /// The regex, monospaced. Yes/no rules have none. A rule that doesn't compile (only possible
@@ -698,7 +723,7 @@ mod tests {
                 id: 11,
                 pattern: "^notes$".into(),
                 tag_template: "personal".into(),
-                exceptions: BTreeSet::from([2, 3]),
+                exceptions: BTreeSet::from([RuleTarget::Clone(2), RuleTarget::Clone(3)]),
                 ..Rule::new(RuleField::Name)
             },
             Rule {
@@ -733,6 +758,23 @@ mod tests {
                 egui::CentralPanel::default_margins().show(ui, |ui| {
                     ui.horizontal(|ui| page.search_field(ui));
                     if let Some(action) = page.show(ui, fixture.cx()) {
+                        if let TagsAction::SetRuleException {
+                            rule_id,
+                            target,
+                            excepted,
+                        } = &action
+                        {
+                            let rule = fixture
+                                .rules
+                                .iter_mut()
+                                .find(|rule| rule.id == *rule_id)
+                                .unwrap();
+                            if *excepted {
+                                rule.exceptions.insert(*target);
+                            } else {
+                                rule.exceptions.remove(target);
+                            }
+                        }
                         actions.push(action);
                     }
                 });
@@ -911,7 +953,7 @@ mod tests {
         assert_eq!(h.state().0.editor.as_ref().map(|r| r.id), Some(10));
         assert!(h.query_by_label("Tags 3 clones of 4").is_some());
         assert!(h.query_by_label("me/side-project: lang:rust").is_some());
-        assert_eq!(h.get_all_by_label("Add exception").count(), 3);
+        assert_eq!(h.get_all_by_label("Add exception").count(), 4);
         h.get_all_by_label("Add exception").next().unwrap().click();
         h.run();
         assert!(h.query_by_label("Remove exception").is_some());
@@ -926,10 +968,41 @@ mod tests {
                 },
                 TagsAction::SetRuleException {
                     rule_id: 10,
-                    clone_id: 1,
+                    target: RuleTarget::Clone(1),
                     excepted: true
                 },
                 TagsAction::DeleteRule(11),
+            ]
+        );
+    }
+
+    #[test]
+    fn rule_editor_adds_and_removes_remote_exceptions() {
+        let mut h = harness(Harness::builder());
+        h.run();
+        // The first rule matches only the two remote repositories.
+        h.get_all_by_label("Edit").next().unwrap().click();
+        h.run();
+        assert!(h.query_by_label("Tags 2 remote repos of 2").is_some());
+        h.get_all_by_label("Add exception").next().unwrap().click();
+        h.run();
+        assert!(h.query_by_label("Tags 1 remote repo of 2").is_some());
+        h.get_by_label("Remove exception").click();
+        h.run();
+        assert!(h.query_by_label("Tags 2 remote repos of 2").is_some());
+        assert_eq!(
+            h.state().2,
+            [
+                TagsAction::SetRuleException {
+                    rule_id: 12,
+                    target: RuleTarget::Repo(20),
+                    excepted: true
+                },
+                TagsAction::SetRuleException {
+                    rule_id: 12,
+                    target: RuleTarget::Repo(20),
+                    excepted: false
+                },
             ]
         );
     }

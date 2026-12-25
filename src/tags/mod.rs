@@ -4,7 +4,7 @@
 
 pub mod query;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use regex::{Regex, RegexBuilder};
 
@@ -89,8 +89,14 @@ pub struct Rule {
     pub tag_template: String,
     pub case_insensitive: bool,
     pub enabled: bool,
-    /// Clones this rule doesn't apply to.
-    pub exceptions: BTreeSet<i64>,
+    /// Clones and repositories this rule skips.
+    pub exceptions: BTreeSet<RuleTarget>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RuleTarget {
+    Clone(i64),
+    Repo(i64),
 }
 
 impl Rule {
@@ -108,6 +114,16 @@ impl Rule {
             enabled: true,
             exceptions: BTreeSet::new(),
         }
+    }
+
+    /// A clone can have an exception of its own or inherit one from its main repo.
+    pub fn exception_for(&self, target: RuleTarget, repo_id: Option<i64>) -> Option<RuleTarget> {
+        if self.exceptions.contains(&target) {
+            return Some(target);
+        }
+        repo_id
+            .map(RuleTarget::Repo)
+            .filter(|repo| self.exceptions.contains(repo))
     }
 
     /// The whole condition of a yes/no rule: "is a fork", "isn't archived". `None` for rules
@@ -163,6 +179,8 @@ pub fn normalize_tag(raw: &str) -> Result<String, String> {
 pub struct CloneFacts {
     /// The clone's ID, or the repo's in an index of repos that aren't cloned.
     pub id: i64,
+    /// The main repo ID of a clone, used to inherit repository exceptions.
+    pub repo_id: Option<i64>,
     /// `owner/name`, or the folder name for clones without a hosted remote.
     pub full_name: String,
     pub owner: Option<String>,
@@ -182,6 +200,7 @@ impl CloneFacts {
         let (folder, _) = layout::split_suffix(clone.folder_name());
         Self {
             id: clone.id,
+            repo_id: clone.repo_id,
             full_name: clone.display_name(),
             owner: url.map(|u| u.owner.clone()),
             name: url.map_or_else(|| folder.to_owned(), |u| u.name.clone()),
@@ -197,6 +216,7 @@ impl CloneFacts {
     pub fn from_repo(repo: &RepoRow) -> Self {
         Self {
             id: repo.id,
+            repo_id: None,
             full_name: repo.full_name(),
             owner: Some(repo.owner.clone()),
             name: repo.name.clone(),
@@ -231,13 +251,10 @@ pub fn clone_manual_tags(
 /// A rule ready to apply.
 #[derive(Debug)]
 pub struct CompiledRule {
-    pub id: i64,
     field: RuleField,
     regex: Option<Regex>,
     flag: bool,
     template: String,
-    enabled: bool,
-    exceptions: HashSet<i64>,
 }
 
 pub fn compile(rule: &Rule) -> Result<CompiledRule, String> {
@@ -266,18 +283,15 @@ pub fn compile(rule: &Rule) -> Result<CompiledRule, String> {
         normalize_tag(template)?;
     }
     Ok(CompiledRule {
-        id: rule.id,
         field: rule.field,
         regex,
         flag,
         template: template.to_owned(),
-        enabled: rule.enabled,
-        exceptions: rule.exceptions.iter().copied().collect(),
     })
 }
 
 impl CompiledRule {
-    /// The tags this rule gives a clone, ignoring exceptions and whether it's enabled.
+    /// The tags this rule gives a clone or repo, ignoring exceptions and whether it's enabled.
     pub fn tags_for(&self, facts: &CloneFacts) -> Vec<String> {
         let flag = |value: Option<bool>| value == Some(self.flag);
         let values: Vec<&str> = match self.field {
@@ -313,10 +327,6 @@ impl CompiledRule {
             }
         }
         tags
-    }
-
-    pub fn applies_to(&self, clone_id: i64) -> bool {
-        self.enabled && !self.exceptions.contains(&clone_id)
     }
 }
 
@@ -378,30 +388,30 @@ impl TagIndex {
         manual: &HashMap<i64, BTreeSet<String>>,
         rules: &[Rule],
     ) -> Self {
-        Self::build_with(clones, manual, rules, true)
+        Self::build_with(clones, manual, rules, RuleTarget::Clone)
     }
 
-    /// Tags of repos that aren't cloned, by repo ID. Rules apply to them as they do to
-    /// clones, but exceptions don't: those are made for one clone.
+    /// Tags of repo rows, by repo ID.
     pub fn build_for_repos(
         repos: &[CloneFacts],
         manual: &HashMap<i64, BTreeSet<String>>,
         rules: &[Rule],
     ) -> Self {
-        Self::build_with(repos, manual, rules, false)
+        Self::build_with(repos, manual, rules, RuleTarget::Repo)
     }
 
     fn build_with(
         subjects: &[CloneFacts],
         manual: &HashMap<i64, BTreeSet<String>>,
         rules: &[Rule],
-        exceptions: bool,
+        target: fn(i64) -> RuleTarget,
     ) -> Self {
         let mut index = TagIndex::default();
         let mut compiled = Vec::new();
         for rule in rules {
             match compile(rule) {
-                Ok(rule) => compiled.push(rule),
+                Ok(pattern) if rule.enabled => compiled.push((rule, pattern)),
+                Ok(_) => {}
                 Err(e) => {
                     index.rule_errors.insert(rule.id, e);
                 }
@@ -412,15 +422,12 @@ impl TagIndex {
                 manual: manual.get(&facts.id).cloned().unwrap_or_default(),
                 auto: BTreeMap::new(),
             };
-            let applies = |rule: &&CompiledRule| {
-                if exceptions {
-                    rule.applies_to(facts.id)
-                } else {
-                    rule.enabled
+            let target = target(facts.id);
+            for (rule, pattern) in &compiled {
+                if rule.exception_for(target, facts.repo_id).is_some() {
+                    continue;
                 }
-            };
-            for rule in compiled.iter().filter(applies) {
-                for tag in rule.tags_for(facts) {
+                for tag in pattern.tags_for(facts) {
                     tagging.auto.entry(tag).or_default().push(rule.id);
                 }
             }
@@ -462,6 +469,7 @@ mod tests {
         let (owner, name) = full.split_once('/').unwrap();
         CloneFacts {
             id,
+            repo_id: None,
             full_name: full.into(),
             owner: Some(owner.into()),
             name: name.into(),
@@ -583,7 +591,7 @@ mod tests {
         assert_eq!(index.counts["typescript"].auto, 1);
 
         // An exception stops the rule for that clone only; disabling stops it everywhere.
-        lang.exceptions.insert(1);
+        lang.exceptions.insert(RuleTarget::Clone(1));
         let mut disabled = mine;
         disabled.enabled = false;
         let index = TagIndex::build(&clones, &manual, &[lang, disabled]);
@@ -634,7 +642,7 @@ mod tests {
             ignored: false,
         };
         let mut lang = rule(10, RuleField::Language, "(.+)", "lang:$1");
-        lang.exceptions.insert(1); // clone 1, which isn't repo 1
+        lang.exceptions.insert(RuleTarget::Clone(1));
         let archived = rule(11, RuleField::Archived, "yes", "archived");
         let manual = HashMap::from([(1, BTreeSet::from(["later".to_owned()]))]);
         let index = TagIndex::build_for_repos(
@@ -657,5 +665,32 @@ mod tests {
         assert_eq!(index.count_into([1, 2, 99], &mut counts), 2);
         assert_eq!(counts["later"].manual, 1);
         assert_eq!(counts.len(), 3);
+    }
+
+    #[test]
+    fn repo_exceptions_follow_the_repository_into_clones() {
+        let mut rule = rule(10, RuleField::Language, "^rust$", "rust");
+        rule.exceptions.insert(RuleTarget::Repo(1));
+        let repos = [
+            facts(1, "me/api", Some("Rust")),
+            facts(2, "me/web", Some("Rust")),
+        ];
+        let clones = [
+            CloneFacts {
+                repo_id: Some(2),
+                ..facts(1, "me/web", Some("Rust"))
+            },
+            CloneFacts {
+                repo_id: Some(1),
+                ..facts(2, "me/api", Some("Rust"))
+            },
+        ];
+        let manual = HashMap::from([(1, BTreeSet::from(["work".into()]))]);
+        let repo_index = TagIndex::build_for_repos(&repos, &manual, std::slice::from_ref(&rule));
+        assert_eq!(repo_index.tags_of(1), BTreeSet::from(["work".into()]));
+        assert_eq!(repo_index.tags_of(2), BTreeSet::from(["rust".into()]));
+        let clone_index = TagIndex::build(&clones, &HashMap::new(), &[rule]);
+        assert_eq!(clone_index.tags_of(1), BTreeSet::from(["rust".into()]));
+        assert!(clone_index.tags_of(2).is_empty());
     }
 }

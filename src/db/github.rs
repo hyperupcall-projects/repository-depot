@@ -798,6 +798,8 @@ fn merge_repo(tx: &Transaction<'_>, from: i64, into: i64) -> Result<()> {
         "UPDATE OR IGNORE fork_links SET parent_repo_id = ?2 WHERE parent_repo_id = ?1",
         "INSERT OR IGNORE INTO repo_tags (repo_id, tag_id)
              SELECT ?2, tag_id FROM repo_tags WHERE repo_id = ?1",
+        "INSERT OR IGNORE INTO repo_rule_exceptions (rule_id, repo_id)
+             SELECT rule_id, ?2 FROM repo_rule_exceptions WHERE repo_id = ?1",
         "UPDATE repos SET parent_repo_id = ?2 WHERE parent_repo_id = ?1",
         "UPDATE repos SET renamed_to_id = ?2 WHERE renamed_to_id = ?1",
         "UPDATE repos SET ignored = max(ignored, (SELECT ignored FROM repos WHERE id = ?1))
@@ -994,6 +996,8 @@ mod tests {
 
     #[test]
     fn renames_follow_the_node_id_and_merge_rows() {
+        use crate::tags::{Rule, RuleField, RuleTarget};
+
         let mut db = Db::open_in_memory().unwrap();
         db.apply_sync(&[fetched(meta("A", "me", "old-name"), &[Source::Owned])])
             .unwrap();
@@ -1006,6 +1010,15 @@ mod tests {
             })
             .unwrap();
         db.add_tag(&[], &[scanned_row], "kept").unwrap();
+        let rule_id = db
+            .save_rule(&Rule {
+                pattern: ".+".into(),
+                tag_template: "auto".into(),
+                ..Rule::new(RuleField::Name)
+            })
+            .unwrap();
+        db.set_rule_exception(rule_id, RuleTarget::Repo(scanned_row), true)
+            .unwrap();
         db.apply_sync(&[fetched(meta("A", "me", "new-name"), &[Source::Owned])])
             .unwrap();
 
@@ -1019,6 +1032,12 @@ mod tests {
             store.repo_manual.values().collect::<Vec<_>>(),
             [&BTreeSet::from(["kept".to_owned()])],
             "repo tags move to the surviving row"
+        );
+        let surviving_repo = *store.repo_manual.keys().next().unwrap();
+        assert_ne!(scanned_row, surviving_repo);
+        assert_eq!(
+            store.rules[0].exceptions,
+            BTreeSet::from([RuleTarget::Repo(surviving_repo)])
         );
         let catalog = db.catalog().unwrap();
         assert!(catalog.inbox.is_empty(), "the merged repo is cloned");

@@ -6,7 +6,7 @@ use anyhow::{Context, Result};
 use rusqlite::params;
 
 use super::Db;
-use crate::tags::{Rule, RuleField};
+use crate::tags::{Rule, RuleField, RuleTarget};
 
 /// What rules may look at for a repo. Flags are `None` until a sync has described the repo.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -50,13 +50,23 @@ impl Db {
             store.repo_manual.entry(repo).or_default().insert(tag);
         }
 
-        let mut exceptions: HashMap<i64, BTreeSet<i64>> = HashMap::new();
-        let mut stmt = self
-            .conn
-            .prepare("SELECT rule_id, clone_id FROM rule_exceptions")?;
-        for row in stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))? {
-            let (rule, clone) = row?;
-            exceptions.entry(rule).or_default().insert(clone);
+        let mut exceptions: HashMap<i64, BTreeSet<RuleTarget>> = HashMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT rule_id, clone_id, 0 FROM rule_exceptions
+             UNION ALL
+             SELECT rule_id, repo_id, 1 FROM repo_rule_exceptions",
+        )?;
+        for row in stmt.query_map([], |r| {
+            let id = r.get(1)?;
+            let target = if r.get::<_, bool>(2)? {
+                RuleTarget::Repo(id)
+            } else {
+                RuleTarget::Clone(id)
+            };
+            Ok((r.get::<_, i64>(0)?, target))
+        })? {
+            let (rule, target) = row?;
+            exceptions.entry(rule).or_default().insert(target);
         }
         let mut stmt = self.conn.prepare(
             "SELECT id, field, pattern, tag_template, case_insensitive, enabled
@@ -222,24 +232,32 @@ impl Db {
         Ok(())
     }
 
-    /// Adds (or removes) an exception: the rule doesn't apply to this clone.
+    /// Adds or removes a clone or repository exception.
     pub fn set_rule_exception(
         &mut self,
         rule_id: i64,
-        clone_id: i64,
+        target: RuleTarget,
         excepted: bool,
     ) -> Result<()> {
-        if excepted {
-            self.conn.execute(
+        let (sql, id) = match (target, excepted) {
+            (RuleTarget::Clone(id), true) => (
                 "INSERT OR IGNORE INTO rule_exceptions (rule_id, clone_id) VALUES (?1, ?2)",
-                params![rule_id, clone_id],
-            )?;
-        } else {
-            self.conn.execute(
+                id,
+            ),
+            (RuleTarget::Clone(id), false) => (
                 "DELETE FROM rule_exceptions WHERE rule_id = ?1 AND clone_id = ?2",
-                params![rule_id, clone_id],
-            )?;
-        }
+                id,
+            ),
+            (RuleTarget::Repo(id), true) => (
+                "INSERT OR IGNORE INTO repo_rule_exceptions (rule_id, repo_id) VALUES (?1, ?2)",
+                id,
+            ),
+            (RuleTarget::Repo(id), false) => (
+                "DELETE FROM repo_rule_exceptions WHERE rule_id = ?1 AND repo_id = ?2",
+                id,
+            ),
+        };
+        self.conn.execute(sql, params![rule_id, id])?;
         Ok(())
     }
 }
@@ -374,26 +392,44 @@ mod tests {
             tag_template: "archived".into(),
             ..Rule::new(RuleField::Archived)
         });
-        db.set_rule_exception(id, ids[0], true).unwrap();
+        let repo_id = db
+            .conn
+            .query_row("SELECT repo_id FROM clones WHERE id = ?1", [ids[0]], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let clone = RuleTarget::Clone(ids[0]);
+        let repo = RuleTarget::Repo(repo_id);
+        db.set_rule_exception(id, clone, true).unwrap();
+        db.set_rule_exception(id, repo, true).unwrap();
+        db.set_rule_exception(id, repo, true).unwrap();
         db.set_rule_enabled(second.unwrap(), false).unwrap();
 
         let store = db.tag_store().unwrap();
         assert_eq!(store.rules.len(), 2);
         assert_eq!(store.rules[0].id, id);
         assert_eq!(store.rules[0].tag_template, "rust", "trimmed");
-        assert_eq!(store.rules[0].exceptions, BTreeSet::from([ids[0]]));
+        assert_eq!(store.rules[0].exceptions, BTreeSet::from([clone, repo]));
         assert!(!store.rules[1].enabled);
 
         rule.id = id;
         rule.pattern = "^go$".into();
         db.save_rule(&rule).unwrap();
-        db.set_rule_exception(id, ids[0], false).unwrap();
+        db.set_rule_exception(id, repo, false).unwrap();
         let store = db.tag_store().unwrap();
         assert_eq!(store.rules[0].pattern, "^go$");
-        assert!(store.rules[0].exceptions.is_empty());
+        assert_eq!(store.rules[0].exceptions, BTreeSet::from([clone]));
 
+        db.set_rule_exception(id, repo, true).unwrap();
         db.delete_rule(id).unwrap();
         assert_eq!(db.tag_store().unwrap().rules.len(), 1);
+        let remaining: i64 = db
+            .conn
+            .query_row("SELECT count(*) FROM repo_rule_exceptions", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 0);
         rule.id = 999;
         assert!(db.save_rule(&rule).is_err());
     }

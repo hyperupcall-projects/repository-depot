@@ -27,7 +27,7 @@ use crate::git::scan::{self, ScanResult, ScanSettings};
 use crate::github::{self, RateLimit, Viewer};
 use crate::jobs::{self, OnChange, Run, RunSpec, Target};
 use crate::log;
-use crate::tags::{self, Rule};
+use crate::tags::{self, Rule, RuleTarget};
 use crate::token::{self, TokenSource};
 
 /// The most often the UI repaints for streaming output.
@@ -116,7 +116,7 @@ pub enum Command {
     },
     SetRuleException {
         rule_id: i64,
-        clone_id: i64,
+        target: RuleTarget,
         excepted: bool,
     },
     /// Open repos in an editor or other app.
@@ -675,11 +675,11 @@ async fn run(
             }
             Command::SetRuleException {
                 rule_id,
-                clone_id,
+                target,
                 excepted,
             } => {
                 tag_write(&shared, move |db| {
-                    db.set_rule_exception(rule_id, clone_id, excepted)
+                    db.set_rule_exception(rule_id, target, excepted)
                 });
             }
             Command::SetRemote {
@@ -1452,6 +1452,7 @@ mod tests {
     /// Tag and rule commands reach the database and come back as fresh tags; bad input is refused.
     #[test]
     fn tag_commands_end_to_end() {
+        use crate::db::RepoMeta;
         use crate::tags::RuleField;
 
         let base =
@@ -1464,6 +1465,17 @@ mod tests {
             config_file: base.join("config.toml"),
             db_file: base.join("data/repository-depot.db"),
             workspaces_dir: base.join("data/workspaces"),
+        };
+        let remote = {
+            let mut db = Db::open(&paths.db_file).unwrap();
+            db.add_manual_repo(&RepoMeta {
+                node_id: "remote".into(),
+                owner: "me".into(),
+                name: "app".into(),
+                ..Default::default()
+            })
+            .unwrap();
+            RuleTarget::Repo(db.catalog().unwrap().inbox[0].id)
         };
         let config = Config {
             clone_root: Some(root),
@@ -1521,7 +1533,7 @@ mod tests {
         let rule_id = store.rules[0].id;
         backend.send(Command::SetRuleException {
             rule_id,
-            clone_id: id,
+            target: RuleTarget::Clone(id),
             excepted: true,
         });
         let store = wait_for(&backend, "the exception", |event| match event {
@@ -1535,7 +1547,31 @@ mod tests {
             }
             _ => None,
         });
-        assert!(store.rules[0].exceptions.contains(&id));
+        assert!(store.rules[0].exceptions.contains(&RuleTarget::Clone(id)));
+
+        for excepted in [true, false] {
+            backend.send(Command::SetRuleException {
+                rule_id,
+                target: remote,
+                excepted,
+            });
+            let store = wait_for(
+                &backend,
+                "the updated repo exception",
+                |event| match event {
+                    Event::Tags(store)
+                        if store
+                            .rules
+                            .first()
+                            .is_some_and(|rule| rule.exceptions.contains(&remote) == excepted) =>
+                    {
+                        Some(store)
+                    }
+                    _ => None,
+                },
+            );
+            assert!(store.rules[0].exceptions.contains(&RuleTarget::Clone(id)));
+        }
 
         drop(backend);
         let _ = fs::remove_dir_all(&base);

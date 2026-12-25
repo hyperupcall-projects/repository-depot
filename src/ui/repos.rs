@@ -16,7 +16,7 @@ use crate::git::status::Status;
 use crate::launch::LaunchMode;
 use crate::layout;
 use crate::tags::query::{self, Query};
-use crate::tags::{CloneFacts, Rule, TagCount, TagIndex};
+use crate::tags::{CloneFacts, Rule, RuleTarget, TagCount, TagIndex};
 use crate::ui::filter::{Filter, Item, keep_together};
 use crate::ui::import::ImportPage;
 use crate::ui::remote_list::{
@@ -1507,7 +1507,13 @@ impl ReposPage {
                 }
                 RepositoryRow::Remote(repo) => {
                     extras.tags = Some(Box::new(|ui, action| {
-                        selected_tags(ui, RowId::Remote(repo.id), cx.repo_tags, cx.rules, action);
+                        selected_tags(
+                            ui,
+                            RuleTarget::Repo(repo.id),
+                            cx.repo_tags,
+                            cx.rules,
+                            action,
+                        );
                     }));
                     if !ignored {
                         extras.details = Some(Box::new(|ui, _| remote_details(ui, repo)));
@@ -2283,23 +2289,24 @@ fn clone_panel_extras<'a>(clone: &'a CloneInfo, cx: &ReposContext<'a>) -> Extras
     let (tags, rules) = (cx.tags, cx.rules);
     Extras {
         tags: Some(Box::new(move |ui, action| {
-            selected_tags(ui, RowId::Clone(clone.id), tags, rules, action);
+            selected_tags(ui, RuleTarget::Clone(clone.id), tags, rules, action);
         })),
         details: Some(Box::new(|ui, action| details(ui, clone, action))),
         ..Extras::default()
     }
 }
 
-/// Tags of the selected row, with removal for manual tags and rule exceptions for clones.
+/// Tags of the selected row, with removal for manual tags and exceptions for rule tags.
 fn selected_tags(
     ui: &mut egui::Ui,
-    row: RowId,
+    target: RuleTarget,
     index: &TagIndex,
     rules: &[Rule],
     action: &mut Option<ReposAction>,
 ) {
-    let id = match row {
-        RowId::Clone(id) | RowId::Remote(id) => id,
+    let (id, exception_help) = match target {
+        RuleTarget::Clone(id) => (id, "Skip this rule for this clone"),
+        RuleTarget::Repo(id) => (id, "Skip this rule for this repository and its clones"),
     };
     let Some(tagging) = index
         .by_clone
@@ -2316,9 +2323,9 @@ fn selected_tags(
                 .on_hover_text("Manual tag. Click to remove it.")
                 .clicked()
             {
-                let (clone_ids, repo_ids) = match row {
-                    RowId::Clone(id) => (vec![id], Vec::new()),
-                    RowId::Remote(id) => (Vec::new(), vec![id]),
+                let (clone_ids, repo_ids) = match target {
+                    RuleTarget::Clone(id) => (vec![id], Vec::new()),
+                    RuleTarget::Repo(id) => (Vec::new(), vec![id]),
                 };
                 *action = Some(ReposAction::Tags(TagsAction::RemoveTag {
                     clone_ids,
@@ -2341,16 +2348,15 @@ fn selected_tags(
                 ui.weak("(also manual)");
             }
             // One action per frame: except the first rule; any others show up next.
-            if let RowId::Clone(clone_id) = row
-                && let Some(&rule_id) = rule_ids.first()
+            if let Some(&rule_id) = rule_ids.first()
                 && ui
                     .small_button("Add exception")
-                    .on_hover_text("Stop the rule that adds this tag from applying to this clone")
+                    .on_hover_text(exception_help)
                     .clicked()
             {
                 *action = Some(ReposAction::Tags(TagsAction::SetRuleException {
                     rule_id,
-                    clone_id,
+                    target,
                     excepted: true,
                 }));
             }
@@ -3778,7 +3784,7 @@ mod tests {
         );
     }
 
-    /// Like `harness`, but clone 1 has a manual tag and a rule tags facebook/ repos.
+    /// Like `harness`, with a manual tag on clone 1 and a rule that tags a clone and a remote.
     fn tagged_harness<'a>() -> Harness<'a, State> {
         use std::collections::{BTreeSet, HashMap};
 
@@ -3787,6 +3793,7 @@ mod tests {
         let mut page = ReposPage::new();
         page.show_remote = false;
         page.scan_finished(Ok(synced_scan()));
+        page.set_catalog(sample_catalog());
         Harness::builder()
             .with_size([1280.0, 640.0])
             .build_ui_state(
@@ -3799,13 +3806,20 @@ mod tests {
                         .collect();
                     let rules = vec![Rule {
                         id: 10,
-                        pattern: "^facebook/".into(),
+                        pattern: "^(facebook/react|me/dotfiles)$".into(),
                         tag_template: "upstream".into(),
                         ..Rule::new(RuleField::FullName)
                     }];
                     let manual = HashMap::from([(1, BTreeSet::from(["work".to_owned()]))]);
                     let tags = TagIndex::build(&facts, &manual, &rules);
-                    let repo_tags = TagIndex::default();
+                    let repos: Vec<_> = page
+                        .catalog()
+                        .unwrap()
+                        .inbox
+                        .iter()
+                        .map(CloneFacts::from_repo)
+                        .collect();
+                    let repo_tags = TagIndex::build_for_repos(&repos, &HashMap::new(), &rules);
                     egui::CentralPanel::default_margins().show(ui, |ui| {
                         let cx = ReposContext {
                             has_clone_root: true,
@@ -3886,7 +3900,7 @@ mod tests {
                 }),
                 ReposAction::Tags(TagsAction::SetRuleException {
                     rule_id: 10,
-                    clone_id: 1,
+                    target: RuleTarget::Clone(1),
                     excepted: true
                 }),
                 ReposAction::Tags(TagsAction::AddTag {
@@ -3904,6 +3918,25 @@ mod tests {
         page.view = View::All;
         page.show_remote = true;
         page.show_local = false;
+    }
+
+    #[test]
+    fn remote_selection_adds_a_rule_exception() {
+        let mut h = tagged_harness();
+        show_remote_only(&mut h);
+        h.run();
+        h.get_by_label("me/dotfiles").click();
+        h.run();
+        h.get_by_label("Add exception").click();
+        h.run();
+        assert_eq!(
+            h.state().1,
+            [ReposAction::Tags(TagsAction::SetRuleException {
+                rule_id: 10,
+                target: RuleTarget::Repo(10),
+                excepted: true,
+            })]
+        );
     }
 
     #[test]

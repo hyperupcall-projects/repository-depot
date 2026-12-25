@@ -25,6 +25,7 @@ const MIGRATIONS: &[M<'static>] = &[
     M::up(include_str!("migrations/004_repo_stars.sql")),
     M::up(include_str!("migrations/005_repo_tags.sql")),
     M::up(include_str!("migrations/006_fork_defaults.sql")),
+    M::up(include_str!("migrations/007_repo_rule_exceptions.sql")),
 ];
 
 /// Stamped into every database this app creates (SQLite's `application_id`), so a file
@@ -80,6 +81,7 @@ const EXPECTED: &[(i64, &str, &[&str])] = &[
     (4, "repos", &["stars"]),
     (5, "repo_tags", &["repo_id", "tag_id"]),
     (6, "fork_links", &["chosen"]),
+    (7, "repo_rule_exceptions", &["rule_id", "repo_id"]),
 ];
 
 pub fn migrations() -> Migrations<'static> {
