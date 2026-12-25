@@ -1,4 +1,4 @@
-//! The Repositories tab: local clones and GitHub repos, Ignored, Forks, Problems, Tags and Import.
+//! The Repositories tab: local clones and GitHub repos, Ignored, Forks, Problems, Tags and Add.
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use eframe::egui;
 use egui_extras::{Column, TableBuilder, TableRow};
 
-use crate::backend::{ImportMove, LauncherInfo, LayoutMove, SyncReport};
+use crate::backend::{CreateRepo, CreatedRepo, ImportMove, LauncherInfo, LayoutMove, SyncReport};
 use crate::db::github::RepoSummary;
 use crate::db::{Catalog, ForkDecision, RepoRow};
 use crate::git::import::ImportPreview;
@@ -17,8 +17,8 @@ use crate::launch::LaunchMode;
 use crate::layout;
 use crate::tags::query::{self, Query};
 use crate::tags::{CloneFacts, Rule, RuleTarget, TagCount, TagIndex};
+use crate::ui::add::AddPage;
 use crate::ui::filter::{Filter, Item, keep_together};
-use crate::ui::import::ImportPage;
 use crate::ui::remote_list::{
     self, ForkShow, ForksContext, ForksState, SortKey as RepoColumn, SourceFilter,
 };
@@ -60,6 +60,11 @@ pub enum ReposAction {
     PreviewImport {
         folder: Option<PathBuf>,
         paths: Vec<PathBuf>,
+    },
+    CreateRepo(CreateRepo),
+    LoadRepositoryOrganizations {
+        request: u64,
+        account: String,
     },
     ImportUrl(String),
     Import(Vec<ImportMove>),
@@ -103,7 +108,7 @@ enum View {
     Forks,
     Problems,
     Tags,
-    Import,
+    Add,
 }
 
 impl View {
@@ -114,7 +119,7 @@ impl View {
             View::Forks => "Forks",
             View::Problems => "Problems",
             View::Tags => "Tags",
-            View::Import => "Import",
+            View::Add => "Add",
         }
     }
 }
@@ -399,7 +404,7 @@ const MISSING_HELP: &str = "An earlier scan found these, but their folder is gon
     within the clone root is matched back to its old entry by its main remote. Forget removes the \
     entry and its tags.";
 const STRAYS_HELP: &str = "Folders under the clone root that aren't git repos. Only \
-    <letter>/<name> is scanned, so repos deeper inside these aren't seen; Import can find them.";
+    <letter>/<name> is scanned, so repos deeper inside these aren't seen; Add can find them.";
 
 struct RepositoryList {
     selection: Selection<RowId>,
@@ -419,7 +424,7 @@ impl RepositoryList {
 
 pub struct ReposPage {
     view: View,
-    /// The search, language and hide toggles every view but Tags and Import shares.
+    /// The search, language and hide toggles every view but Tags and Add shares.
     filter: Filter,
     /// A tag query for All Repositories and Ignored, like `work AND NOT old`.
     tag_filter: String,
@@ -440,7 +445,7 @@ pub struct ReposPage {
     repositories: RepositoryList,
     /// Problems' selection, by clone ID.
     problems_selection: Selection,
-    /// On the right of each list but Tags and Import, for acting on the selection.
+    /// On the right of each list but Tags and Add, for acting on the selection.
     panel: SelectionPanel,
     /// `Some((done, total))` while a scan runs.
     scanning: Option<(usize, usize)>,
@@ -457,7 +462,7 @@ pub struct ReposPage {
     forks: ForksState,
     /// IDs of ignored repos, to tell which clones are of one.
     ignored_repos: HashSet<i64>,
-    import: ImportPage,
+    add: AddPage,
     /// The Tags view: the rules, their search and the rule editor.
     tags: TagsPage,
 }
@@ -490,7 +495,7 @@ impl ReposPage {
             cloning: HashSet::new(),
             forks: ForksState::new(),
             ignored_repos: HashSet::new(),
-            import: ImportPage::new(),
+            add: AddPage::new(),
             tags: TagsPage::new(),
         }
     }
@@ -546,16 +551,28 @@ impl ReposPage {
         }
     }
 
+    pub fn repo_created(&mut self, result: Result<CreatedRepo, String>) {
+        self.add.repo_created(result);
+    }
+
+    pub fn set_github_account(&mut self, login: Option<&str>) {
+        self.add.set_github_account(login);
+    }
+
+    pub fn repository_organizations(&mut self, request: u64, result: Result<Vec<String>, String>) {
+        self.add.repository_organizations(request, result);
+    }
+
     pub fn import_searching(&mut self) {
-        self.import.searching();
+        self.add.searching();
     }
 
     pub fn import_preview(&mut self, preview: Result<ImportPreview, String>) {
-        self.import.set_preview(preview);
+        self.add.set_preview(preview);
     }
 
     pub fn import_url_finished(&mut self, result: Result<String, String>) {
-        self.import.url_finished(result);
+        self.add.url_finished(result);
     }
 
     pub fn layout_moves_finished(&mut self, result: Result<String, String>) {
@@ -566,10 +583,10 @@ impl ReposPage {
         }
     }
 
-    /// A folder was picked for Import: show it there (the app starts the search).
+    /// A folder was picked for import: show Add while the app starts the search.
     pub fn import_folder_picked(&mut self, path: &std::path::Path) {
-        self.import.set_folder(path);
-        self.view = View::Import;
+        self.add.set_folder(path);
+        self.view = View::Add;
     }
 
     pub fn notice(&mut self, message: String) {
@@ -628,11 +645,11 @@ impl ReposPage {
 
         self.tabs(ui, result.as_ref(), catalog.as_ref(), &mut action);
         ui.separator();
-        if self.view != View::Import {
+        if self.view != View::Add {
             self.filters(ui, result.as_ref(), catalog.as_ref(), &cx);
         }
         self.messages(ui, &mut action);
-        if self.view != View::Import {
+        if self.view != View::Add {
             ui.separator();
         }
 
@@ -653,7 +670,9 @@ impl ReposPage {
             view: self.view.title(),
         };
         match self.view {
-            View::Import => self.import.show(ui, cx.default_remote, &mut action),
+            View::Add => self
+                .add
+                .show(ui, cx.has_clone_root, cx.default_remote, &mut action),
             View::Tags => {
                 let cloned: HashSet<_> = scan_result(result.as_ref())
                     .into_iter()
@@ -720,13 +739,13 @@ impl ReposPage {
         self.panel.end_frame(ui);
         match &action {
             Some(ReposAction::PreviewImport { folder, .. }) => {
-                self.view = View::Import;
+                self.view = View::Add;
                 if let Some(folder) = folder {
-                    self.import.set_folder(folder);
+                    self.add.set_folder(folder);
                 }
             }
             Some(ReposAction::Import(moves)) => {
-                self.import.moves_started();
+                self.add.moves_started();
                 self.notice = Some(format!(
                     "Moving {} into place. Progress is in the Runner tab.",
                     plural(moves.len() as u32, "repo", "repos")
@@ -782,7 +801,7 @@ impl ReposPage {
             View::Ignored => self.ignored.selection.len(),
             View::Forks => self.forks.selection.len(),
             View::Problems => self.problems_selection.len(),
-            View::Tags | View::Import => return None,
+            View::Tags | View::Add => return None,
         })
     }
 
@@ -796,7 +815,7 @@ impl ReposPage {
                         || (self.show == Show::All && self.branch.trim().is_empty()))
             }
             View::Ignored => self.source == SourceFilter::Any,
-            View::Forks | View::Problems | View::Tags | View::Import => false,
+            View::Forks | View::Problems | View::Tags | View::Add => false,
         };
         (only_tags && query_valid && !tag.is_empty() && !self.filter.has_text())
             .then(|| tag.to_owned())
@@ -893,7 +912,7 @@ impl ReposPage {
             };
             ui.selectable_value(&mut self.view, View::Problems, problems);
             ui.selectable_value(&mut self.view, View::Tags, "Tags");
-            ui.selectable_value(&mut self.view, View::Import, "Import");
+            ui.selectable_value(&mut self.view, View::Add, "Add");
 
             keep_together(ui, 200.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -945,7 +964,7 @@ impl ReposPage {
             View::All => Some("Leave out ignored repositories and their clones"),
             View::Problems => Some("Leave out clones of ignored repositories"),
             View::Forks => Some("Leave out forks you ignored"),
-            View::Ignored | View::Tags | View::Import => None,
+            View::Ignored | View::Tags | View::Add => None,
         };
         if self.view != View::Tags {
             ui.horizontal_wrapped(|ui| {
@@ -1036,7 +1055,7 @@ impl ReposPage {
                 self.tags.search_field(ui);
                 self.clear_filters_button(ui);
             }
-            View::Import => {}
+            View::Add => {}
         }
     }
 
@@ -1066,7 +1085,7 @@ impl ReposPage {
     fn any_filter(&self) -> bool {
         match self.view {
             View::Tags => return self.tags.has_search(),
-            View::Import => return false,
+            View::Add => return false,
             _ => {}
         }
         self.filter.has_text()
@@ -1082,7 +1101,7 @@ impl ReposPage {
                 }
                 View::Forks => self.fork_show != ForkShow::All,
                 View::Problems => self.problem_show != ProblemShow::All,
-                View::Tags | View::Import => false,
+                View::Tags | View::Add => false,
             }
     }
 
@@ -1824,7 +1843,7 @@ impl ReposPage {
                             row.col(|ui| {
                                 if ui
                                     .small_button("Look for repos inside")
-                                    .on_hover_text("Open it in Import")
+                                    .on_hover_text("Find repositories in this folder")
                                     .clicked()
                                 {
                                     *action = Some(ReposAction::PreviewImport {
@@ -4540,11 +4559,86 @@ mod tests {
     }
 
     #[test]
+    fn add_view_creates_local_or_github_repositories() {
+        use egui::accesskit::Role;
+
+        let mut h = harness(Harness::builder());
+        h.get_by_label("Add").click();
+        h.run();
+        assert!(h.query_by_label("New Repository").is_some());
+        assert!(h.query_by_label("Import Repository").is_some());
+        assert!(h.query_by_label("GitHub owner").is_none());
+        assert!(h.query_by_label("GitHub visibility").is_none());
+        let enter_name = |h: &mut Harness<'_, State>, name: &str| {
+            h.get_by_role_and_label(Role::TextInput, "Repository name")
+                .focus();
+            h.run();
+            h.get_by_role_and_label(Role::TextInput, "Repository name")
+                .type_text(name);
+            h.run();
+        };
+        enter_name(&mut h, "local-tool");
+        h.get_by_label("Create repository").click();
+        h.run_steps(3);
+        assert_eq!(
+            h.state().1,
+            [ReposAction::CreateRepo(CreateRepo {
+                name: "local-tool".into(),
+                github: None,
+            })]
+        );
+        assert!(h.query_by_label("Creating repository…").is_some());
+        h.state_mut().0.repo_created(Ok(CreatedRepo {
+            message: "Created local-tool.".into(),
+            warning: None,
+        }));
+        h.run();
+        assert!(h.query_by_label("Created local-tool.").is_some());
+        h.state_mut().0.set_github_account(Some("octocat"));
+        enter_name(&mut h, "hosted-tool");
+        h.get_by_label("Also create on GitHub").click();
+        h.run();
+        assert_eq!(
+            h.state().1[1],
+            ReposAction::LoadRepositoryOrganizations {
+                request: 1,
+                account: "octocat".into(),
+            }
+        );
+        h.state_mut()
+            .0
+            .repository_organizations(1, Ok(vec!["example-org".into()]));
+        h.run();
+        h.get_by_role_and_label(Role::ComboBox, "GitHub owner")
+            .click();
+        h.run();
+        assert!(h.query_by_label("octocat (personal)").is_some());
+        h.get_by_label("example-org").click();
+        h.run();
+        assert!(h.query_by_label("GitHub visibility").is_some());
+        h.get_by_label("Public").click();
+        h.run();
+        h.get_by_label("Create repository").click();
+        h.run_steps(3);
+        assert_eq!(
+            h.state().1[2],
+            ReposAction::CreateRepo(CreateRepo {
+                name: "hosted-tool".into(),
+                github: Some(crate::backend::GitHubTarget {
+                    account: "octocat".into(),
+                    organization: Some("example-org".into()),
+                    visibility: crate::backend::GitHubVisibility::Public,
+                }),
+            })
+        );
+    }
+
+    #[test]
     fn import_url_adds_a_manual_repository_to_all_repositories() {
         use egui::accesskit::Role;
 
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::Import;
+        h.state_mut().0.view = View::Add;
         h.run();
         let url = "https://github.com/someone/tool";
         h.get_by_role_and_label(Role::TextInput, "GitHub repository URL")
@@ -4581,7 +4675,7 @@ mod tests {
     #[test]
     fn import_moves_the_selected_repos() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::Import;
+        h.state_mut().0.view = View::Add;
         h.state_mut().0.import_preview(Ok(sample_import()));
         h.run();
         assert!(h.query_by_label("3 selected").is_some());
@@ -4615,7 +4709,7 @@ mod tests {
     #[test]
     fn unticking_rename_keeps_origin() {
         let mut h = harness(Harness::builder());
-        h.state_mut().0.view = View::Import;
+        h.state_mut().0.view = View::Add;
         h.state_mut().0.import_preview(Ok(sample_import()));
         h.run();
         h.get_by_label("Rename the remote \"origin\" to \"me\"")
@@ -4668,7 +4762,7 @@ mod tests {
                 },
             ]
         );
-        assert_eq!(h.state().0.import.folder, "/home/someone/code/p/photos");
+        assert_eq!(h.state().0.add.folder, "/home/someone/code/p/photos");
     }
 
     #[test]
@@ -5027,21 +5121,21 @@ mod tests {
 
         h.set_size(egui::vec2(700.0, 560.0));
         h.run();
-        let import = h.get_by_label("Import").rect();
+        let add = h.get_by_label("Add").rect();
         let sync = h.get_by_label("Sync with GitHub").rect();
         let tags = h.get_by_role_and_label(Role::TextInput, "Tags").rect();
         let clear = h.get_by_label("Clear filters").rect();
-        assert!(import.bottom() <= sync.top());
+        assert!(add.bottom() <= sync.top());
         assert!(tags.right() < clear.left() && tags.y_range().intersects(clear.y_range()));
 
-        // Import has none.
-        h.get_by_label("Import").click();
+        // Add has no filters.
+        h.get_by_label("Add").click();
         h.run();
         assert!(h.query_by_label("Search").is_none());
     }
 
     #[test]
-    fn tags_sits_left_of_import_with_only_its_own_search() {
+    fn tags_sits_left_of_add_with_only_its_own_search() {
         use egui::accesskit::Role;
 
         let mut h = harness(Harness::builder());
@@ -5052,8 +5146,8 @@ mod tests {
             .find(|node| node.rect().top() < problems.bottom())
             .unwrap();
         let tags = tags_tab.rect();
-        let import = h.get_by_label("Import").rect();
-        assert!(problems.right() < tags.left() && tags.right() < import.left());
+        let add = h.get_by_label("Add").rect();
+        assert!(problems.right() < tags.left() && tags.right() < add.left());
 
         tags_tab.click();
         h.state_mut().0.filter.text = "react".into();
@@ -5190,11 +5284,11 @@ mod tests {
             .click();
         h.run();
         h.render().unwrap().save(dir.join("tags_view.png")).unwrap();
-        h.state_mut().0.import.folder = "/home/someone/old".into();
+        h.state_mut().0.add.folder = "/home/someone/old".into();
         h.state_mut().0.import_preview(Ok(sample_import()));
-        h.get_by_label("Import").click();
+        h.get_by_label("Add").click();
         h.run();
-        h.render().unwrap().save(dir.join("import.png")).unwrap();
+        h.render().unwrap().save(dir.join("add.png")).unwrap();
     }
 
     #[test]

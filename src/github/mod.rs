@@ -33,6 +33,13 @@ pub struct RateLimit {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PageInfo {
+    has_next_page: bool,
+    end_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
 struct GraphqlResponse<T> {
     data: Option<T>,
     #[serde(default)]
@@ -115,6 +122,77 @@ pub async fn whoami(http: &reqwest::Client, token: &str) -> Result<(Viewer, Rate
     )
     .await?;
     Ok((data.viewer, data.rate_limit))
+}
+
+/// Organizations the signed-in user can create repositories in.
+pub async fn repository_organizations(
+    http: &reqwest::Client,
+    token: &str,
+    account: &str,
+) -> Result<Vec<String>> {
+    #[derive(Deserialize)]
+    struct Data {
+        viewer: Memberships,
+    }
+    #[derive(Deserialize)]
+    struct Memberships {
+        login: String,
+        organizations: OrganizationPage,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OrganizationPage {
+        page_info: PageInfo,
+        nodes: Vec<Option<Organization>>,
+    }
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Organization {
+        login: String,
+        viewer_can_create_repositories: bool,
+    }
+
+    let mut cursor: Option<String> = None;
+    let mut organizations = Vec::new();
+    loop {
+        let data: Data = graphql(
+            http,
+            token,
+            "query($cursor: String) {
+                viewer {
+                    login
+                    organizations(first: 100, after: $cursor) {
+                        nodes { login viewerCanCreateRepositories }
+                        pageInfo { hasNextPage endCursor }
+                    }
+                }
+            }",
+            serde_json::json!({ "cursor": cursor }),
+        )
+        .await?;
+        if !data.viewer.login.eq_ignore_ascii_case(account) {
+            bail!("The GitHub account changed. Check your sign-in in Settings.");
+        }
+        let page = data.viewer.organizations;
+        organizations.extend(
+            page.nodes
+                .into_iter()
+                .flatten()
+                .filter(|org| org.viewer_can_create_repositories)
+                .map(|org| org.login),
+        );
+        if !page.page_info.has_next_page {
+            break;
+        }
+        let next = page.page_info.end_cursor;
+        if next.is_none() || next == cursor {
+            bail!("GitHub couldn't continue listing organizations.");
+        }
+        cursor = next;
+    }
+    organizations.sort_by_key(|login| login.to_ascii_lowercase());
+    organizations.dedup_by(|a, b| a.eq_ignore_ascii_case(b));
+    Ok(organizations)
 }
 
 fn first_chars(text: &str, max: usize) -> &str {

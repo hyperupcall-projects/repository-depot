@@ -4,11 +4,11 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Result, bail};
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
-use super::{Shared, lock, start_run, with_db};
+use super::{Shared, clone_root, lock, start_run, with_db};
 use crate::git::import::{self, Discovery, ImportPreview, PlanContext};
 use crate::jobs::{Run, RunSpec, Target, TargetStatus};
 use crate::layout;
@@ -51,24 +51,13 @@ pub struct LayoutMove {
     pub owner: Option<String>,
 }
 
-fn clone_root(shared: &Shared) -> Result<PathBuf> {
-    let root = lock(&shared.config)
-        .clone_root
-        .clone()
-        .ok_or_else(|| anyhow!("Set a clone root in Settings first."))?;
-    if !root.is_dir() {
-        bail!("The clone root {} doesn't exist.", root.display());
-    }
-    Ok(root)
-}
-
 /// Searches `folder` (or takes `paths` as the repos) and plans each move.
 pub(super) async fn preview(
     shared: &Shared,
     folder: Option<PathBuf>,
     paths: Vec<PathBuf>,
 ) -> Result<ImportPreview> {
-    let root = clone_root(shared)?;
+    let root = clone_root(&lock(&shared.config))?;
     let discovery = match &folder {
         Some(folder) => {
             let folder = folder.clone();
@@ -105,7 +94,7 @@ pub(super) async fn run_import(
     scan_tx: mpsc::UnboundedSender<()>,
 ) -> Result<()> {
     let _layout_guard = shared.layout_scan.lock().await;
-    let root = clone_root(&shared)?;
+    let root = clone_root(&lock(&shared.config))?;
     run_moves(&shared, &root, &moves).await?;
     let _ = scan_tx.send(());
     Ok(())
@@ -118,7 +107,7 @@ pub(super) async fn move_into_place(
     scan_tx: mpsc::UnboundedSender<()>,
 ) -> Result<String> {
     let _layout_guard = shared.layout_scan.lock().await;
-    let root = clone_root(shared)?;
+    let root = clone_root(&lock(&shared.config))?;
     let paths: HashSet<_> = with_db(shared, |db| db.clone_paths())
         .await?
         .into_iter()

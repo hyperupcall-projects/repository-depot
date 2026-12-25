@@ -18,7 +18,7 @@ use tokio::task::{JoinHandle, spawn_blocking};
 
 pub use import::{ImportMove, LayoutMove};
 pub use open::{LaunchRequest, LauncherInfo};
-pub use repos::SyncReport;
+pub use repos::{CreateRepo, CreatedRepo, GitHubTarget, GitHubVisibility, SyncReport};
 
 use crate::config::{Config, Paths};
 use crate::db::{Catalog, Db, ForkDecision, HistoryEntry, Snippet, TagStore};
@@ -93,6 +93,11 @@ pub enum Command {
         folder: Option<PathBuf>,
         paths: Vec<PathBuf>,
     },
+    CreateRepo(CreateRepo),
+    LoadRepositoryOrganizations {
+        request: u64,
+        account: String,
+    },
     ImportUrl(String),
     Import(Vec<ImportMove>),
     MoveIntoPlace(Vec<LayoutMove>),
@@ -165,6 +170,11 @@ pub enum Event {
     FolderPicked {
         purpose: FolderPurpose,
         path: PathBuf,
+    },
+    RepoCreated(Result<CreatedRepo, String>),
+    RepositoryOrganizations {
+        request: u64,
+        result: Result<Vec<String>, String>,
     },
     ImportSearching,
     ImportPreview(Result<ImportPreview, String>),
@@ -619,6 +629,31 @@ async fn run(
                     shared.emitter.emit(Event::ImportPreview(result));
                 });
             }
+            Command::CreateRepo(request) => {
+                let shared = shared.clone();
+                let scan_tx = scan_tx.clone();
+                tokio::spawn(async move {
+                    let result = repos::create_repo(&shared, request)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    let rescan = result.is_ok();
+                    shared.emitter.emit(Event::RepoCreated(result));
+                    if rescan {
+                        let _ = scan_tx.send(());
+                    }
+                });
+            }
+            Command::LoadRepositoryOrganizations { request, account } => {
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let result = repos::repository_organizations(&shared, &account)
+                        .await
+                        .map_err(|e| format!("{e:#}"));
+                    shared
+                        .emitter
+                        .emit(Event::RepositoryOrganizations { request, result });
+                });
+            }
             Command::ImportUrl(url) => {
                 let shared = shared.clone();
                 tokio::spawn(async move {
@@ -814,6 +849,17 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+fn clone_root(config: &Config) -> anyhow::Result<PathBuf> {
+    let root = config
+        .clone_root
+        .clone()
+        .ok_or_else(|| anyhow!("Set a clone root in Settings first."))?;
+    if !root.is_dir() {
+        anyhow::bail!("The clone root {} doesn't exist.", root.display());
+    }
+    Ok(root)
 }
 
 fn scan_inputs_differ(old: &Config, new: &Config) -> bool {
@@ -1019,6 +1065,76 @@ mod tests {
             .output()
             .unwrap();
         assert!(output.status.success(), "{output:?}");
+    }
+
+    #[test]
+    fn create_local_repo_and_rescan() {
+        let base =
+            std::env::temp_dir().join(format!("repository-depot-create-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let root = base.join("code");
+        let existing = root.join("t/tool");
+        fs::create_dir_all(&existing).unwrap();
+        fs::write(existing.join("keep"), "existing project").unwrap();
+        let paths = Paths {
+            config_file: base.join("config.toml"),
+            db_file: base.join("data/repository-depot.db"),
+            workspaces_dir: base.join("data/workspaces"),
+        };
+        let config = Config {
+            clone_root: Some(root.clone()),
+            ..Default::default()
+        };
+        let backend = Backend::start(egui::Context::default(), paths, config);
+        wait_for(&backend, "the initial scan", |event| match event {
+            Event::Scan(result) => Some(result.unwrap()),
+            _ => None,
+        });
+        backend.send(Command::CreateRepo(CreateRepo {
+            name: "../escape".into(),
+            github: None,
+        }));
+        let error = wait_for(&backend, "the invalid name", |event| match event {
+            Event::RepoCreated(Err(error)) => Some(error),
+            _ => None,
+        });
+        assert_eq!(error, "Enter a valid repository folder name.");
+
+        backend.send(Command::CreateRepo(CreateRepo {
+            name: "  tool  ".into(),
+            github: None,
+        }));
+        let created = wait_for(&backend, "the new repository", |event| match event {
+            Event::RepoCreated(result) => Some(result.unwrap()),
+            _ => None,
+        });
+        let path = root.join("t/tool~2");
+        assert_eq!(created.message, format!("Created {}.", path.display()));
+        assert!(created.warning.is_none());
+        assert!(path.join(".git").is_dir());
+        assert_eq!(
+            fs::read_to_string(existing.join("keep")).unwrap(),
+            "existing project"
+        );
+        let scan = wait_for(
+            &backend,
+            "the new repository in the scan",
+            |event| match event {
+                Event::Scan(Ok(scan)) if scan.clones.iter().any(|clone| clone.abs_path == path) => {
+                    Some(scan)
+                }
+                _ => None,
+            },
+        );
+        let clone = scan
+            .clones
+            .iter()
+            .find(|clone| clone.abs_path == path)
+            .unwrap();
+        assert!(clone.remotes.is_empty());
+        assert!(clone.status.as_ref().unwrap().head.is_none());
+        drop(backend);
+        fs::remove_dir_all(base).unwrap();
     }
 
     /// Clones three repos through the backend, using local folders in place of GitHub:

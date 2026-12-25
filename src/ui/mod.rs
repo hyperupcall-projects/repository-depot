@@ -1,5 +1,5 @@
+pub mod add;
 pub mod filter;
-pub mod import;
 pub mod log;
 pub mod remote_list;
 pub mod repos;

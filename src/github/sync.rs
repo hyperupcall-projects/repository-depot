@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::task::JoinSet;
 
-use super::graphql_with_warnings;
+use super::{PageInfo, graphql_with_warnings};
 use crate::config::Sources;
 use crate::db::{FetchedRepo, RepoMeta, Source};
 use crate::time;
@@ -130,13 +130,6 @@ struct GhTopicNode {
 struct Page {
     page_info: PageInfo,
     nodes: Vec<Option<GhRepo>>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PageInfo {
-    has_next_page: bool,
-    end_cursor: Option<String>,
 }
 
 impl GhRepo {
@@ -482,6 +475,93 @@ pub fn parse_repo_reference(text: &str) -> Option<(String, String)> {
         .then(|| (owner.to_owned(), name.trim_end_matches(".git").to_owned()))
 }
 
+#[derive(Deserialize)]
+struct RestRepo {
+    node_id: String,
+    name: String,
+    full_name: String,
+    owner: GhLogin,
+    description: Option<String>,
+    language: Option<String>,
+    #[serde(default)]
+    topics: Vec<String>,
+    fork: bool,
+    archived: bool,
+    private: bool,
+    pushed_at: Option<String>,
+    ssh_url: Option<String>,
+    #[serde(default)]
+    stargazers_count: u32,
+}
+
+impl RestRepo {
+    fn into_meta(self) -> RepoMeta {
+        RepoMeta {
+            node_id: self.node_id,
+            owner: self.owner.login,
+            name: self.name,
+            description: self.description,
+            language: self.language,
+            topics: self.topics,
+            is_fork: self.fork,
+            is_archived: self.archived,
+            is_private: self.private,
+            pushed_at: self.pushed_at,
+            ssh_url: self.ssh_url,
+            stars: self.stargazers_count,
+        }
+    }
+}
+
+fn rest_request(
+    http: &reqwest::Client,
+    token: &str,
+    method: reqwest::Method,
+    url: &str,
+) -> reqwest::RequestBuilder {
+    http.request(method, url)
+        .bearer_auth(token)
+        .header("Accept", "application/vnd.github+json")
+        .header("X-GitHub-Api-Version", "2022-11-28")
+}
+
+/// Creates an empty repository under the authenticated user or the selected organization.
+pub async fn create_repo(
+    http: &reqwest::Client,
+    token: &str,
+    organization: Option<&str>,
+    name: &str,
+    private: bool,
+) -> Result<RepoMeta> {
+    let url = match organization {
+        Some(org) => format!("https://api.github.com/orgs/{org}/repos"),
+        None => "https://api.github.com/user/repos".to_owned(),
+    };
+    let response = rest_request(http, token, reqwest::Method::POST, &url)
+        .json(&json!({ "name": name, "private": private }))
+        .send()
+        .await
+        .context("couldn't reach GitHub")?;
+    let status = response.status();
+    if status != reqwest::StatusCode::CREATED {
+        let body: Value = response.json().await.unwrap_or_default();
+        let message = body["message"]
+            .as_str()
+            .unwrap_or("Could not create repository.");
+        let details = body["errors"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|error| error["message"].as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let message = [message, details.as_str()].join(" ");
+        bail!("GitHub returned {status}: {}", message.trim_end());
+    }
+    let repo: RestRepo = response.json().await.context("unexpected REST response")?;
+    Ok(repo.into_meta())
+}
+
 /// What the REST API says about a repo that no source lists.
 pub enum RestCheck {
     Exists,
@@ -496,32 +576,15 @@ pub async fn check_repo(
     owner: &str,
     name: &str,
 ) -> Result<RestCheck> {
-    #[derive(Deserialize)]
-    struct RestRepo {
-        node_id: String,
-        name: String,
-        full_name: String,
-        owner: GhLogin,
-        description: Option<String>,
-        language: Option<String>,
-        #[serde(default)]
-        topics: Vec<String>,
-        fork: bool,
-        archived: bool,
-        private: bool,
-        pushed_at: Option<String>,
-        ssh_url: Option<String>,
-        #[serde(default)]
-        stargazers_count: u32,
-    }
-    let response = http
-        .get(format!("https://api.github.com/repos/{owner}/{name}"))
-        .bearer_auth(token)
-        .header("Accept", "application/vnd.github+json")
-        .header("X-GitHub-Api-Version", "2022-11-28")
-        .send()
-        .await
-        .context("couldn't reach GitHub")?;
+    let response = rest_request(
+        http,
+        token,
+        reqwest::Method::GET,
+        &format!("https://api.github.com/repos/{owner}/{name}"),
+    )
+    .send()
+    .await
+    .context("couldn't reach GitHub")?;
     match response.status() {
         reqwest::StatusCode::NOT_FOUND => return Ok(RestCheck::NotFound),
         status if !status.is_success() => bail!("GitHub returned {status} for {owner}/{name}"),
@@ -534,20 +597,7 @@ pub async fn check_repo(
     {
         return Ok(RestCheck::Exists);
     }
-    Ok(RestCheck::Moved(RepoMeta {
-        node_id: repo.node_id,
-        owner: repo.owner.login,
-        name: repo.name,
-        description: repo.description,
-        language: repo.language,
-        topics: repo.topics,
-        is_fork: repo.fork,
-        is_archived: repo.archived,
-        is_private: repo.private,
-        pushed_at: repo.pushed_at,
-        ssh_url: repo.ssh_url,
-        stars: repo.stargazers_count,
-    }))
+    Ok(RestCheck::Moved(repo.into_meta()))
 }
 
 /// The current UTC year and time as `YYYY-MM-DDTHH:MM:SSZ`.

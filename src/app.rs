@@ -157,7 +157,13 @@ impl App {
         match event {
             Event::Log(entry) => self.log.push(entry),
             Event::Db(result) => self.db = Some(result),
-            Event::Auth(state) => self.auth = state,
+            Event::Auth(state) => {
+                self.repos.set_github_account(match &state {
+                    AuthState::SignedIn { viewer, .. } => Some(&viewer.login),
+                    _ => None,
+                });
+                self.auth = state;
+            }
             Event::AccountMessage(message) => self.settings.set_account_message(message),
             Event::ScanStarted => self.repos.scan_started(),
             Event::ScanProgress { done, total } => self.repos.scan_progress(done, total),
@@ -196,6 +202,10 @@ impl App {
                 }
                 FolderPurpose::CloneRoot => self.settings.set_clone_root(&path),
             },
+            Event::RepoCreated(result) => self.repos.repo_created(result),
+            Event::RepositoryOrganizations { request, result } => {
+                self.repos.repository_organizations(request, result);
+            }
             Event::ImportSearching => self.repos.import_searching(),
             Event::ImportPreview(result) => self.repos.import_preview(result),
             Event::ImportUrlFinished(result) => self.repos.import_url_finished(result),
@@ -239,6 +249,10 @@ impl App {
             ReposAction::PreviewImport { folder, paths } => {
                 self.backend.send(Command::PreviewImport { folder, paths });
             }
+            ReposAction::CreateRepo(request) => self.backend.send(Command::CreateRepo(request)),
+            ReposAction::LoadRepositoryOrganizations { request, account } => self
+                .backend
+                .send(Command::LoadRepositoryOrganizations { request, account }),
             ReposAction::ImportUrl(url) => self.backend.send(Command::ImportUrl(url)),
             ReposAction::Import(moves) => self.backend.send(Command::Import(moves)),
             ReposAction::MoveIntoPlace(moves) => self.backend.send(Command::MoveIntoPlace(moves)),
@@ -415,6 +429,11 @@ fn log_entries(event: &Event, logged_last_sync: &mut bool) -> Vec<Entry> {
         Event::RepoActionFailed(message)
         | Event::TagActionFailed(message)
         | Event::LaunchFailed(message) => Entry::error(message),
+        Event::RepoCreated(Ok(created)) => match &created.warning {
+            Some(warning) => Entry::warning(&created.message).detail(warning),
+            None => Entry::info(&created.message),
+        },
+        Event::RepoCreated(Err(e)) => Entry::error("Couldn't create the repository").detail(e),
         Event::ImportPreview(Err(e)) => Entry::error("Couldn't plan the import").detail(e),
         Event::ImportUrlFinished(Ok(message)) => Entry::info(message),
         Event::ImportUrlFinished(Err(e)) => {

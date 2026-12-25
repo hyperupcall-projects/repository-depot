@@ -54,7 +54,7 @@ pub fn parse(url: &str, github_aliases: &[String]) -> Option<RemoteUrl> {
     })
 }
 
-/// Parses a GitHub repository link or clone URL entered in the Import tab.
+/// Parses a GitHub repository link or clone URL entered in Add.
 pub fn parse_github_repo_url(url: &str) -> Option<RemoteUrl> {
     let parsed = parse(url.trim().split(['?', '#']).next()?, &[])?;
     let valid_name = !matches!(parsed.name.as_str(), "." | "..")

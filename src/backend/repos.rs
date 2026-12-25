@@ -1,17 +1,19 @@
 //! Backend tasks for GitHub sync, triage and cloning.
 
 use std::collections::{BTreeMap, HashSet};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::{Result, anyhow, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use tokio::sync::mpsc;
 use tokio::task::spawn_blocking;
 
-use super::{Event, Shared, lock, start_run, with_db};
+use super::{Event, Shared, clone_root, lock, start_run, with_db};
 use crate::db::{RepoMeta, Source};
 use crate::git;
+use crate::github;
 use crate::github::sync::{self, Lookup, RestCheck, SyncRequest};
 use crate::jobs::{RunSpec, Target, TargetStatus};
 use crate::layout;
@@ -39,6 +41,31 @@ pub struct SyncReport {
     pub counts: BTreeMap<Source, usize>,
     pub warnings: Vec<String>,
     pub took: Duration,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GitHubVisibility {
+    Private,
+    Public,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct GitHubTarget {
+    pub account: String,
+    pub organization: Option<String>,
+    pub visibility: GitHubVisibility,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct CreateRepo {
+    pub name: String,
+    pub github: Option<GitHubTarget>,
+}
+
+pub struct CreatedRepo {
+    pub message: String,
+    /// Local creation succeeded, but a GitHub step failed.
+    pub warning: Option<String>,
 }
 
 async fn github_token() -> Result<String> {
@@ -102,6 +129,139 @@ pub(super) async fn refresh_catalog(shared: &Shared) {
             .emitter
             .log(log::Entry::error("Couldn't build the repo lists").detail(format!("{e:#}"))),
     }
+}
+
+pub(super) async fn repository_organizations(
+    shared: &Shared,
+    account: &str,
+) -> Result<Vec<String>> {
+    github::repository_organizations(http(shared)?, &github_token().await?, account).await
+}
+
+pub(super) async fn create_repo(shared: &Shared, request: CreateRepo) -> Result<CreatedRepo> {
+    let name = request.name.trim();
+    if matches!(name, "" | "." | "..")
+        || name.eq_ignore_ascii_case(".git")
+        || name.contains(['/', '\\'])
+        || name.contains(char::is_control)
+    {
+        bail!("Enter a valid repository folder name.");
+    }
+    if request.github.is_some()
+        && !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "GitHub repository names can use letters, numbers, hyphens, underscores and periods."
+        );
+    }
+
+    let _layout_guard = shared.layout_scan.lock().await;
+    let (root, remote) = {
+        let config = lock(&shared.config);
+        (clone_root(&config)?, config.remotes.default_name.clone())
+    };
+    let taken = with_db(shared, |db| {
+        Ok(db
+            .clone_paths()?
+            .iter()
+            .map(|path| path.to_lowercase())
+            .collect())
+    })
+    .await?;
+    let hosted = if let Some(target) = &request.github {
+        if let Some(org) = &target.organization
+            && (org.is_empty()
+                || !org
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
+        {
+            bail!("Invalid GitHub organization name.");
+        }
+        let client = http(shared)?;
+        let token = github_token().await?;
+        let (viewer, _) = github::whoami(client, &token).await?;
+        if !viewer.login.eq_ignore_ascii_case(&target.account) {
+            bail!("The GitHub account changed. Check your sign-in in Settings.");
+        }
+        Some((client, token, target))
+    } else {
+        None
+    };
+    let owner = request
+        .github
+        .as_ref()
+        .map(|target| target.organization.as_deref().unwrap_or(&target.account));
+    let relative = layout::assign_path(&root, &taken, name, owner);
+    let path = root.join(relative);
+    init_repo(&path).await?;
+
+    let mut created = CreatedRepo {
+        message: format!("Created {}.", path.display()),
+        warning: None,
+    };
+    if let Some((client, token, target)) = hosted {
+        match sync::create_repo(
+            client,
+            &token,
+            target.organization.as_deref(),
+            name,
+            target.visibility == GitHubVisibility::Private,
+        )
+        .await
+        {
+            Ok(meta) => {
+                let full_name = meta.full_name();
+                created.message = format!("Created {} and {full_name} on GitHub.", path.display());
+                let linked = add_github_remote(&path, &remote, &meta).await;
+                let saved = store_manual_repo(shared, meta).await;
+                let mut warnings = Vec::new();
+                if let Err(e) = linked {
+                    warnings.push(format!("Couldn't connect the GitHub remote: {e:#}"));
+                }
+                if let Err(e) = saved {
+                    warnings.push(format!(
+                        "Couldn't save the GitHub repository in Depot: {e:#}"
+                    ));
+                }
+                if !warnings.is_empty() {
+                    created.warning = Some(warnings.join("\n"));
+                }
+            }
+            Err(e) => {
+                let login = target.organization.as_deref().unwrap_or(&target.account);
+                created.warning = Some(format!(
+                    "Couldn't confirm creation of {login}/{name} on GitHub: {e:#}"
+                ));
+            }
+        }
+    }
+    Ok(created)
+}
+
+async fn init_repo(path: &Path) -> Result<()> {
+    let parent = path
+        .parent()
+        .expect("repository path is inside the clone root layout");
+    fs::create_dir_all(parent).with_context(|| format!("Couldn't create {}", parent.display()))?;
+    // Reserve the directory without opening or overwriting an existing repository.
+    fs::create_dir(path).with_context(|| format!("Couldn't create {}", path.display()))?;
+    if let Err(e) = git::run(path, &["init", "--quiet"]).await {
+        // Only remove our directory if git left it empty.
+        let _ = fs::remove_dir(path);
+        return Err(e).with_context(|| format!("Couldn't initialize {}", path.display()));
+    }
+    Ok(())
+}
+
+async fn add_github_remote(path: &Path, remote: &str, meta: &RepoMeta) -> Result<()> {
+    let url = meta
+        .ssh_url
+        .as_deref()
+        .ok_or_else(|| anyhow!("GitHub didn't return an SSH URL."))?;
+    git::run(path, &["remote", "add", "--", remote, url]).await?;
+    Ok(())
 }
 
 pub(super) async fn import_url(shared: &Shared, url: &str) -> Result<String> {
