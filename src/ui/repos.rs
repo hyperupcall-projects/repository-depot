@@ -655,8 +655,17 @@ impl ReposPage {
         match self.view {
             View::Import => self.import.show(ui, cx.default_remote, &mut action),
             View::Tags => {
+                let cloned: HashSet<_> = scan_result(result.as_ref())
+                    .into_iter()
+                    .flat_map(|scan| &scan.clones)
+                    .filter_map(|clone| clone.repo_id)
+                    .collect();
                 let tags_cx = TagsContext {
-                    repos: catalog.as_ref().map_or(&[][..], |c| &c.inbox),
+                    repos: catalog
+                        .iter()
+                        .flat_map(|c| c.inbox.iter().chain(&c.ignored))
+                        .filter(|repo| !cloned.contains(&repo.id))
+                        .collect(),
                     facts: cx.facts,
                     index: cx.tags,
                     repo_index: cx.repo_tags,
@@ -1489,8 +1498,7 @@ impl ReposPage {
         } else {
             Targets::mixed(clone_ids, repo_ids)
         };
-        if !ignored
-            && selection.len() == 1
+        if selection.len() == 1
             && let Some(single) = single
         {
             match single {
@@ -1498,12 +1506,12 @@ impl ReposPage {
                     extras = clone_panel_extras(clone, cx);
                 }
                 RepositoryRow::Remote(repo) => {
-                    extras.tags = Some(Box::new(|ui, _| {
-                        if let Some(tagging) = cx.repo_tags.by_clone.get(&repo.id) {
-                            tag_summary(ui, tagging);
-                        }
+                    extras.tags = Some(Box::new(|ui, action| {
+                        selected_tags(ui, RowId::Remote(repo.id), cx.repo_tags, cx.rules, action);
                     }));
-                    extras.details = Some(Box::new(|ui, _| remote_details(ui, repo)));
+                    if !ignored {
+                        extras.details = Some(Box::new(|ui, _| remote_details(ui, repo)));
+                    }
                 }
             }
         }
@@ -1530,29 +1538,25 @@ impl ReposPage {
         if self.view == View::Ignored || !self.show_local {
             return vec![
                 Name,
+                Tags,
                 Remote(RepoColumn::Sources),
                 Remote(RepoColumn::Language),
                 Remote(RepoColumn::Stars),
                 Remote(RepoColumn::Pushed),
-                Tags,
                 Remote(RepoColumn::Description),
             ];
         }
-        let mut columns = vec![Name, Folder, Branch, Changes, Sync];
+        let mut columns = vec![Name, Tags, Folder, Branch, Changes, Sync];
         if self.show_remote {
             columns.extend([
-                Tags,
                 Remote(RepoColumn::Sources),
                 Remote(RepoColumn::Language),
                 Remote(RepoColumn::Stars),
                 Remote(RepoColumn::Pushed),
                 Remote(RepoColumn::Description),
-                Stash,
-                Problems,
             ]);
-        } else {
-            columns.extend([Stash, Tags, Problems]);
         }
+        columns.extend([Stash, Problems]);
         columns
     }
 
@@ -2279,26 +2283,32 @@ fn clone_panel_extras<'a>(clone: &'a CloneInfo, cx: &ReposContext<'a>) -> Extras
     let (tags, rules) = (cx.tags, cx.rules);
     Extras {
         tags: Some(Box::new(move |ui, action| {
-            clone_tags(ui, clone.id, tags, rules, action);
+            selected_tags(ui, RowId::Clone(clone.id), tags, rules, action);
         })),
         details: Some(Box::new(|ui, action| details(ui, clone, action))),
         ..Extras::default()
     }
 }
 
-/// Tags of the one clone selected: manual ones can be removed, automatic ones excepted. The
-/// panel's Tag field adds more.
-fn clone_tags(
+/// Tags of the selected row, with removal for manual tags and rule exceptions for clones.
+fn selected_tags(
     ui: &mut egui::Ui,
-    clone_id: i64,
+    row: RowId,
     index: &TagIndex,
     rules: &[Rule],
     action: &mut Option<ReposAction>,
 ) {
-    let tagging = index.by_clone.get(&clone_id).cloned().unwrap_or_default();
-    if tagging.manual.is_empty() && tagging.auto.is_empty() {
+    let id = match row {
+        RowId::Clone(id) | RowId::Remote(id) => id,
+    };
+    let Some(tagging) = index
+        .by_clone
+        .get(&id)
+        .filter(|tagging| !tagging.is_empty())
+    else {
         ui.weak("None yet");
-    }
+        return;
+    };
     ui.horizontal_wrapped(|ui| {
         for tag in &tagging.manual {
             if ui
@@ -2306,9 +2316,13 @@ fn clone_tags(
                 .on_hover_text("Manual tag. Click to remove it.")
                 .clicked()
             {
+                let (clone_ids, repo_ids) = match row {
+                    RowId::Clone(id) => (vec![id], Vec::new()),
+                    RowId::Remote(id) => (Vec::new(), vec![id]),
+                };
                 *action = Some(ReposAction::Tags(TagsAction::RemoveTag {
-                    clone_ids: vec![clone_id],
-                    repo_ids: Vec::new(),
+                    clone_ids,
+                    repo_ids,
                     tag: tag.clone(),
                 }));
             }
@@ -2326,19 +2340,19 @@ fn clone_tags(
             if tagging.manual.contains(tag) {
                 ui.weak("(also manual)");
             }
-            if ui
-                .small_button("Add exception")
-                .on_hover_text("Stop the rule that adds this tag from applying to this clone")
-                .clicked()
+            // One action per frame: except the first rule; any others show up next.
+            if let RowId::Clone(clone_id) = row
+                && let Some(&rule_id) = rule_ids.first()
+                && ui
+                    .small_button("Add exception")
+                    .on_hover_text("Stop the rule that adds this tag from applying to this clone")
+                    .clicked()
             {
-                // One action per frame: except the first rule; any others show up next.
-                if let Some(rule_id) = rule_ids.first() {
-                    *action = Some(ReposAction::Tags(TagsAction::SetRuleException {
-                        rule_id: *rule_id,
-                        clone_id,
-                        excepted: true,
-                    }));
-                }
+                *action = Some(ReposAction::Tags(TagsAction::SetRuleException {
+                    rule_id,
+                    clone_id,
+                    excepted: true,
+                }));
             }
         });
     }
@@ -4442,6 +4456,26 @@ mod tests {
             (added_tag.as_str(), removed_tag.as_str()),
             ("Some Day", "later")
         );
+    }
+
+    #[test]
+    fn remote_details_remove_a_manual_tag() {
+        let mut h = tags_harness(Harness::builder());
+        show_remote_only(&mut h);
+        h.run();
+        h.get_by_label("me/dotfiles").click();
+        h.run();
+        h.get_by_label("later ×").click();
+        h.run();
+        assert_eq!(
+            h.state().1,
+            [ReposAction::Tags(TagsAction::RemoveTag {
+                clone_ids: vec![],
+                repo_ids: vec![10],
+                tag: "later".into(),
+            })]
+        );
+        assert!(h.query_by_label("Selection (1)").is_some());
     }
 
     fn sample_import() -> ImportPreview {

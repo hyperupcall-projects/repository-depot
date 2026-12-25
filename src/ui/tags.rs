@@ -39,8 +39,8 @@ pub enum TagsAction {
 }
 
 pub struct TagsContext<'a> {
-    /// Repos in the Remote List: listed, not cloned, not ignored.
-    pub repos: &'a [RepoRow],
+    /// Uncloned repos in the repository lists, including ignored ones.
+    pub repos: Vec<&'a RepoRow>,
     pub facts: &'a [CloneFacts],
     pub index: &'a TagIndex,
     /// Tags of repos that aren't cloned, by repo ID.
@@ -72,7 +72,7 @@ struct RuleRow<'a> {
     rule: &'a Rule,
     /// Clones it tags.
     clones: usize,
-    /// Repos in the Remote List it tags.
+    /// Uncloned repos it tags.
     repos: usize,
     /// The tags it gives them.
     adds: BTreeSet<&'a str>,
@@ -88,7 +88,7 @@ impl RuleRow<'_> {
     }
 }
 
-/// Every rule, with the clones and Remote List repos it tags and the tags it gives them.
+/// Every rule, with the clones and remote repos it tags and the tags it gives them.
 fn rule_rows<'a>(cx: &TagsContext<'a>) -> Vec<RuleRow<'a>> {
     let (index, repo_index): (&'a TagIndex, &'a TagIndex) = (cx.index, cx.repo_index);
     let mut rows: Vec<RuleRow<'a>> = cx
@@ -130,7 +130,7 @@ fn rule_rows<'a>(cx: &TagsContext<'a>) -> Vec<RuleRow<'a>> {
     for tagging in index.by_clone.values() {
         add(tagging, true);
     }
-    for repo in cx.repos {
+    for repo in &cx.repos {
         if let Some(tagging) = repo_index.by_clone.get(&repo.id) {
             add(tagging, false);
         }
@@ -236,8 +236,8 @@ impl TagsPage {
                 self.editor = Some(Rule::new(RuleField::FullName));
             }
             ui.weak(
-                "Rules add tags automatically and apply live: changing one updates every clone \
-                 and repo. Add tags by hand, and pick repos by tag, in the other views.",
+                "Rules automatically tag both local clones and remote repos. To add a tag by \
+                 hand, select rows in All Repositories and use Add tag in the Selection panel.",
             );
         });
         ui.add_space(4.0);
@@ -309,7 +309,7 @@ impl TagsPage {
                     ("Pattern", SortKey::Pattern),
                     ("Tag", SortKey::Tag),
                     ("Clones", SortKey::Clones),
-                    ("Remote List", SortKey::Repos),
+                    ("Remote repos", SortKey::Repos),
                     ("Exceptions", SortKey::Exceptions),
                 ] {
                     header.col(|ui| {
@@ -455,7 +455,7 @@ impl TagsPage {
                     ui.colored_label(ui.visuals().warn_fg_color, error);
                 }
                 Ok(compiled) => {
-                    let hits: Vec<(&CloneFacts, Vec<String>)> = cx
+                    let clone_hits: Vec<_> = cx
                         .facts
                         .iter()
                         .filter_map(|f| {
@@ -463,16 +463,33 @@ impl TagsPage {
                             (!tags.is_empty()).then_some((f, tags))
                         })
                         .collect();
-                    ui.label(format!(
-                        "Tags {} of {}",
-                        plural(hits.len(), "clone", "clones"),
-                        cx.facts.len()
-                    ));
+                    let remote_hits: Vec<_> = cx
+                        .repos
+                        .iter()
+                        .filter_map(|repo| {
+                            let facts = CloneFacts::from_repo(repo);
+                            let tags = compiled.tags_for(&facts);
+                            (!tags.is_empty()).then_some((facts.full_name, tags))
+                        })
+                        .collect();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(format!(
+                            "Tags {} of {}",
+                            plural(clone_hits.len(), "clone", "clones"),
+                            cx.facts.len()
+                        ));
+                        ui.separator();
+                        ui.label(format!(
+                            "Tags {} of {}",
+                            plural(remote_hits.len(), "remote repo", "remote repos"),
+                            cx.repos.len()
+                        ));
+                    });
                     egui::ScrollArea::vertical()
                         .id_salt("rule_preview")
                         .max_height(220.0)
                         .show(ui, |ui| {
-                            for (facts, tags) in hits {
+                            for (facts, tags) in clone_hits {
                                 ui.horizontal(|ui| {
                                     let excepted = rule.exceptions.contains(&facts.id);
                                     let text = format!("{}: {}", facts.full_name, tags.join(", "));
@@ -504,6 +521,12 @@ impl TagsPage {
                                             excepted: excepted_now,
                                         });
                                     }
+                                });
+                            }
+                            for (name, tags) in remote_hits {
+                                ui.horizontal(|ui| {
+                                    ui.label(format!("{name}: {}", tags.join(", ")));
+                                    ui.weak("remote");
                                 });
                             }
                         });
@@ -599,7 +622,7 @@ mod tests {
     impl Fixture {
         fn cx(&self) -> TagsContext<'_> {
             TagsContext {
-                repos: &self.repos,
+                repos: self.repos.iter().collect(),
                 facts: &self.facts,
                 index: &self.index,
                 repo_index: &self.repo_index,
@@ -861,6 +884,8 @@ mod tests {
         h.run();
         assert!(h.query_by_label("Tags 1 clone of 4").is_some());
         assert!(h.query_by_label("org/cli: org").is_some());
+        assert!(h.query_by_label("Tags 1 remote repo of 2").is_some());
+        assert!(h.query_by_label("org/empty: org").is_some());
         assert!(
             h.query_by_label("Add exception").is_none(),
             "unsaved rules can't have exceptions"
@@ -885,6 +910,8 @@ mod tests {
         h.run();
         assert_eq!(h.state().0.editor.as_ref().map(|r| r.id), Some(10));
         assert!(h.query_by_label("Tags 3 clones of 4").is_some());
+        assert!(h.query_by_label("me/side-project: lang:rust").is_some());
+        assert_eq!(h.get_all_by_label("Add exception").count(), 3);
         h.get_all_by_label("Add exception").next().unwrap().click();
         h.run();
         assert!(h.query_by_label("Remove exception").is_some());
